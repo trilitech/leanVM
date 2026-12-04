@@ -6,7 +6,9 @@
 
 use primitives::field::F192;
 use rand_chacha::ChaCha20Rng;
-use rand_core::{OsRng, RngCore, SeedableRng, TryRngCore};
+#[cfg(not(target_arch = "wasm32"))]
+use rand_core::{OsRng, TryRngCore};
+use rand_core::{RngCore, SeedableRng};
 use std::fmt::{self, Debug, Formatter};
 
 /// Where a zero-knowledge prover draws its randomness.
@@ -30,6 +32,7 @@ impl Randomness {
     #[must_use]
     pub fn seed(self) -> Seed {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Os => {
                 let mut seed = [0u8; 32];
                 OsRng
@@ -37,6 +40,8 @@ impl Randomness {
                     .expect("the operating system gives randomness");
                 Seed(seed)
             }
+            #[cfg(target_arch = "wasm32")]
+            Self::Os => panic!("Randomness::Os is not available on wasm32 targets"),
             Self::Fixed(seed) => Seed(seed),
         }
     }

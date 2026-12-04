@@ -17,5 +17,8 @@ thiserror.workspace = true
 rand_chacha.workspace = true
 rand_core.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rand_core = { version = "0.9", features = ["os_rng"] }
+
 [dev-dependencies]
 primitives = { workspace = true, features = ["test-util"] }
