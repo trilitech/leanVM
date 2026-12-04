@@ -43,7 +43,7 @@ impl Witness {
         // Every table's rows are real, filled to a power of two at flock's floor, so its height is its row count.
         let row_counts = trace.row_counts();
         assert!(
-            row_counts.values().all(|&r| r <= 1 << MAX_LOG_ROWS),
+            row_counts.values().all(|&r| (r as u64) <= 1u64 << MAX_LOG_ROWS),
             "a table exceeds 2^{MAX_LOG_ROWS} rows"
         );
         let taus = PerTable::from_fn(|t: TableId| {
