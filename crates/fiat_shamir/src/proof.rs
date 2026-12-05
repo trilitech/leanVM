@@ -45,9 +45,10 @@ impl ProofTranscript {
         if !cursor.is_empty() {
             return None;
         }
+        // Copied by vector loads: a plain copy is `memory.copy` on wasm32, 48 PVM ticks a byte.
         Some(Self {
-            narg: narg.to_vec(),
-            hints: hints.to_vec(),
+            narg: primitives::mem::to_vec(narg),
+            hints: primitives::mem::to_vec(hints),
         })
     }
 }

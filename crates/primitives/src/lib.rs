@@ -5,6 +5,7 @@ pub mod bit_fold;
 pub mod bits;
 pub mod field;
 pub mod hash;
+pub mod mem;
 pub mod multilinear;
 pub mod stream;
 

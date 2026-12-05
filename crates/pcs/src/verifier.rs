@@ -125,7 +125,7 @@ fn rows_of(openings: &Openings, row_words: usize) -> Vec<Vec<F64>> {
     (0..openings.len())
         .map(|i| {
             let image = openings.image(i);
-            image[image.len() - row_words..].to_vec()
+            primitives::mem::to_vec(&image[image.len() - row_words..])
         })
         .collect()
 }

@@ -440,9 +440,14 @@ const fn digests_as_bytes(out: &mut [MaybeUninit<Hash>]) -> &mut [u8] {
 
 /// Hash each pair of children into its parent, all pairs together, into `parents`.
 fn hash_pairs(pairs: &[[Hash; 2]], parents: &mut Vec<Hash>) {
+    // Written straight into spare capacity: zeroing it first would be `memory.fill` on wasm32,
+    // 42 PVM ticks a byte.
     parents.clear();
-    parents.resize(pairs.len(), [0; 32]);
-    hash_many::<{ 2 * OUT_LEN }>(pairs.as_flattened().as_flattened(), parents.as_flattened_mut());
+    parents.reserve(pairs.len());
+    let out = digests_as_bytes(&mut parents.spare_capacity_mut()[..pairs.len()]);
+    hash_many::<{ 2 * OUT_LEN }>(pairs.as_flattened().as_flattened(), out);
+    // SAFETY: the hasher wrote one digest per pair.
+    unsafe { parents.set_len(pairs.len()) };
 }
 
 /// Query positions with duplicates removed, ascending: the order a phase stores
@@ -500,9 +505,18 @@ impl PrunedMerklePaths {
         let (siblings, []) = siblings.as_chunks::<32>() else {
             return None;
         };
+        // Copied by vector loads: a plain copy is `memory.copy` on wasm32, 48 PVM ticks a byte.
+        let mut rows: Vec<F64> = Vec::with_capacity(words.len());
+        // SAFETY: `rows` has room for `words.len()` words, which the copy initializes before the
+        // length is set; the target is little-endian (`words_as_bytes`), so a word's bytes are its
+        // encoding.
+        unsafe {
+            primitives::mem::copy_nonoverlapping(rows.as_mut_ptr().cast(), words.as_ptr().cast(), 8 * words.len());
+            rows.set_len(words.len());
+        }
         Some(Self {
-            rows: words.iter().map(|w| F64(u64::from_le_bytes(*w))).collect(),
-            sibling_hashes: siblings.to_vec(),
+            rows,
+            sibling_hashes: primitives::mem::to_vec(siblings),
         })
     }
 
@@ -585,9 +599,9 @@ impl PrunedMerklePaths {
         }
 
         // The rows, one after another, hashed as the committer hashed them: zero prefix shared, leaves batched.
-        let bytes: Vec<u8> = self.rows.iter().flat_map(|word| word.0.to_le_bytes()).collect();
+        let bytes = words_as_bytes(&self.rows);
         let mut leaf_hashes = Box::new_uninit_slice(sorted.len());
-        LeafHasher::new(8 * row_words, 8 * leaf_words).hash(&bytes, &mut leaf_hashes);
+        LeafHasher::new(8 * row_words, 8 * leaf_words).hash(bytes, &mut leaf_hashes);
         // SAFETY: the hasher wrote one digest per row.
         let leaf_hashes = unsafe { leaf_hashes.assume_init() };
 
@@ -636,13 +650,16 @@ impl PrunedMerklePaths {
         let mut openings = Openings {
             leaf_words,
             height,
-            images: vec![F64::ZERO; queries.len() * leaf_words],
+            images: Vec::with_capacity(queries.len() * leaf_words),
             paths: Vec::with_capacity(queries.len() * height),
         };
-        for (q, image) in queries.iter().zip(openings.images.chunks_exact_mut(leaf_words)) {
-            // The query's row is the image's tail, after the zero prefix.
+        for q in queries {
+            // The query's row is the image's tail, after the zero prefix. Element loops rather than
+            // a zero-filled buffer copied into: bulk fills and copies cost the wasm32 PVM over 40
+            // ticks a byte.
             let slot = sorted.binary_search(q).ok()?;
-            image[leaf_words - row_words..].copy_from_slice(&self.rows[slot * row_words..][..row_words]);
+            primitives::mem::extend_filled(&mut openings.images, F64::ZERO, leaf_words - row_words);
+            primitives::mem::extend_from_slice(&mut openings.images, &self.rows[slot * row_words..][..row_words]);
 
             // Its sibling at each level is a known node of that level.
             for (lvl, bounds) in starts.windows(2).enumerate() {
