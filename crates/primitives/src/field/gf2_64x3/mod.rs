@@ -740,6 +740,36 @@ mod tests {
         }
     }
 
+    /// The two-lane kernels the wasm32 build runs on `simd128`, here on two plain `u64` lanes,
+    /// against the scalar integer-multiply products and the bit-serial schoolbook, bit for bit.
+    #[test]
+    fn lane_kernels_match_software() {
+        use crate::field::lanes::Scalar;
+        let mut rng = Rng::new(31);
+        let mut pairs = operand_pairs(17);
+        let pick = |rng: &mut Rng| match rng.next_u32() % 5 {
+            0 => 1u64 << (rng.next_u32() % 64),
+            1 => u64::MAX << (rng.next_u32() % 64),
+            2 => u64::MAX >> (rng.next_u32() % 64),
+            3 => 0x1111_1111_1111_1111 << (rng.next_u32() % 4),
+            _ => rng.next_u64(),
+        };
+        for _ in 0..50_000 {
+            let a = F192::new(pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            let b = F192::new(pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            pairs.push((a, b));
+        }
+        for (a, b) in pairs {
+            let got = F192Unreduced::from_words(software::mul_unreduced_lanes::<Scalar>(a, b));
+            assert_eq!(got, software::mul_unreduced_bmul(a, b), "{a:?} * {b:?}");
+            assert_eq!(got, software::mul_unreduced_schoolbook(a, b), "{a:?} * {b:?}");
+            for k in [b.c0, b.c1, b.c2] {
+                let got = F192Unreduced::from_words(software::mul_base_unreduced_lanes::<Scalar>(a, k));
+                assert_eq!(got, software::mul_base_unreduced_bmul(a, k), "{a:?} * {k:#x}");
+            }
+        }
+    }
+
     #[test]
     fn products_match_software() {
         for (a, b) in operand_pairs(2) {

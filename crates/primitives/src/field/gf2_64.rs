@@ -128,7 +128,8 @@ impl MulAssign for F64 {
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "aes"),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq")
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        target_arch = "wasm32"
     )),
     expect(
         clippy::missing_const_for_fn,
@@ -147,9 +148,15 @@ pub fn mul_wide(a: u64, b: u64) -> u128 {
         // SAFETY: pclmulqdq is enabled at compile time.
         unsafe { x86_64::clmul(a, b) }
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let [lo, hi] = super::lanes::clmul_words_simd(a, b);
+        (hi as u128) << 64 | lo as u128
+    }
     #[cfg(not(any(
         all(target_arch = "aarch64", target_feature = "aes"),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq")
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        target_arch = "wasm32"
     )))]
     {
         software::clmul(a, b)

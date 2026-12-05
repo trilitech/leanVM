@@ -15,6 +15,7 @@ pub mod neon;
 pub mod gf2_64;
 pub mod gf2_64x3;
 pub mod gf2_8;
+pub(crate) mod lanes;
 pub mod phi8_tower;
 
 pub use gf2_8::F8;
