@@ -610,11 +610,17 @@ impl PrunedMerklePaths {
         //
         // Every level's known nodes go into one buffer, level `l` at `starts[l]..starts[l + 1]`:
         // both children of each parent, ascending by index.
+        //
+        // Every buffer is sized up front for its most entries: a level has at most one node per
+        // query, and two known children per node. A regrowth would copy, which costs the wasm32 PVM
+        // 48 ticks a byte.
         let mut supplied = self.sibling_hashes.iter();
-        let mut known: Vec<(usize, Hash)> = Vec::new();
+        let mut known: Vec<(usize, Hash)> = Vec::with_capacity(2 * sorted.len() * height);
         let mut starts = Vec::with_capacity(height + 1);
         let mut nodes: Vec<(usize, Hash)> = sorted.iter().copied().zip(leaf_hashes).collect();
-        let (mut parents, mut pairs, mut digests) = (Vec::new(), Vec::new(), Vec::new());
+        let n = sorted.len();
+        let (mut parents, mut pairs, mut digests) =
+            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
         for _ in 0..height {
             starts.push(known.len());
             parents.clear();

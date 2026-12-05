@@ -181,6 +181,11 @@ impl Builder {
     /// Append a gate, returning its wire.
     fn push(&mut self, gate: Gate) -> Wire {
         let id = u32::try_from(self.gates.len()).expect("a gate list fits in 32 bits");
+        // Grow fourfold rather than twofold: circuits run to tens of thousands of gates, and each
+        // regrowth copies the list, a `memory.copy` the wasm32 PVM charges 48 ticks a byte.
+        if self.gates.len() == self.gates.capacity() {
+            self.gates.reserve(3 * self.gates.len().max(64));
+        }
         self.gates.push(gate);
         Wire(Some(GateId(id)))
     }

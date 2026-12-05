@@ -324,10 +324,13 @@ impl<V: Arith> Recorder<V> {
         let (zero, one) = (inner.zero(), inner.one());
         Self {
             inner,
+            // Room up front for the nodes of a zero-knowledge leanVM verification (several
+            // thousand): each regrowth copies the whole vector, and copies are `memory.copy` on
+            // wasm32, which the PVM charges 48 ticks a byte.
             record: Record {
-                nodes: Vec::new(),
-                aux: Vec::new(),
-                rows: Vec::new(),
+                nodes: Vec::with_capacity(1 << 14),
+                aux: Vec::with_capacity(1 << 10),
+                rows: Vec::with_capacity(1 << 10),
                 n_keys: 0,
             },
             hidden: false,
