@@ -351,6 +351,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "needs unwinding; wasm32 panics abort")]
     fn a_squeeze_run_past_the_limit_is_refused_before_any_change() {
         // Fixture: a sponge whose run already consumed all but one byte of the limit.
         let mut sponge = Blake2sDuplex::init([0; 32]);

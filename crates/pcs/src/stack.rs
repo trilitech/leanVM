@@ -1145,7 +1145,12 @@ mod tests {
             point: vec![F192::ZERO; point],
             value: F192::ZERO,
         };
-        for (stride_log, point) in [(1 << 32, 0), (usize::BITS as usize, 0), (usize::MAX, 1)] {
+        #[allow(unused_mut)]
+        let mut cases = vec![(usize::BITS as usize, 0), (usize::MAX, 1)];
+        // On a 32-bit target `usize` has no `2^32`.
+        #[cfg(target_pointer_width = "64")]
+        cases.push((1 << 32, 0));
+        for (stride_log, point) in cases {
             assert!(matches!(
                 check(&[wide(stride_log, point)], &rings),
                 Err(WhirError::PointClaim { index: 0 })

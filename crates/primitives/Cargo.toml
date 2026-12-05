@@ -21,6 +21,10 @@ test-util = ["dep:rand"]
 
 [dev-dependencies]
 primitives = { path = ".", features = ["test-util"] }
+
+# The bench harness links jemalloc, which has no wasm32 port; only `benches/` use it, so the
+# wasm32 test build (`.github/workflows/tzel-wasm32.yml`) leaves it out.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 bench.workspace = true
 
 [[bench]]

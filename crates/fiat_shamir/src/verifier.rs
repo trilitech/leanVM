@@ -278,6 +278,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "needs unwinding; wasm32 panics abort")]
     fn every_message_byte_is_bound() {
         // Flip each message byte in turn: the read value or a later challenge must change.
         //

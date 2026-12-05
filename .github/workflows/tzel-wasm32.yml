@@ -1,0 +1,74 @@
+name: TzEL wasm32
+
+# The TzEL rollup kernel runs the verifier as wasm32, where the field products, BLAKE2s and the
+# bulk copies take their `simd128` paths (field/lanes.rs, field/gf2_64x3/software.rs, hash/x4.rs,
+# mem.rs). Native test runs only reach the scalar emulations of those kernels, so this job runs
+# the tests on wasm32 itself, under wasmtime, where the `cfg(target_arch = "wasm32")` gates select
+# the `simd128` code.
+
+on:
+  push:
+    branches: [ "tzel" ]
+  pull_request:
+    branches: [ "tzel" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tzel-wasm32-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Empty, to override `target-cpu=native` from .cargo/config.toml (a host CPU means nothing on
+  # wasm32) and to build as the rollup kernel does: no global `simd128`, the kernels enable it
+  # per function.
+  RUSTFLAGS: ""
+  CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+  WASMTIME_VERSION: v48.0.11
+
+jobs:
+  test:
+    name: Test on wasm32-wasip1 (wasmtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-wasip1
+      - name: Install wasmtime
+        run: |
+          curl -sSf https://wasmtime.dev/install.sh | bash -s -- --version "$WASMTIME_VERSION"
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+      - name: wasmtime version
+        run: wasmtime --version
+      # Guard against a cfg change silently dropping the `simd128` tests: they exist only on wasm32.
+      - name: The simd128 tests are built
+        run: |
+          list=$(cargo test --release -p primitives --target wasm32-wasip1 --lib -- --list)
+          for t in field::lanes::tests::simd_lanes_match_scalar \
+                   field::gf2_64x3::tests::simd_products_match_scalar \
+                   hash::x4::tests::simd4_lanes_match_scalar4 \
+                   hash::x4::tests::simd_compress_matches_scalar4_rows \
+                   mem::tests::copies_at_every_offset_and_length; do
+            grep -q "^$t: test$" <<<"$list" || { echo "missing wasm32 test $t"; exit 1; }
+          done
+      # Field, hash and copy kernels, the transcript, the PCS and the constraint system. Tests that
+      # need unwinding are ignored on wasm32, whose panics abort.
+      - name: primitives
+        run: cargo test --release -p primitives --target wasm32-wasip1 --lib --tests
+      - name: fiat_shamir
+        run: cargo test --release -p fiat_shamir --target wasm32-wasip1 --lib --tests
+      - name: pcs
+        run: cargo test --release -p pcs --target wasm32-wasip1 --lib --tests
+      - name: flock
+        run: cargo test --release -p flock --target wasm32-wasip1 --lib --tests
+      # The TzEL program's digest, which the verifier recomputes, through the wasm32 hasher.
+      - name: TzEL program digest
+        run: cargo test --release -p leanvm --target wasm32-wasip1 --test tzel_program_digest

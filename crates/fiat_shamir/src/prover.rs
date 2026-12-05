@@ -274,6 +274,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "needs unwinding; wasm32 panics abort")]
     fn hiding_refuses_what_it_cannot_pad() {
         let refused = |run: fn(&mut ProverState)| {
             let mut ps = ProverState::new(&session(), &INSTANCE);

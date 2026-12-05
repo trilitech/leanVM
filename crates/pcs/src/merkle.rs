@@ -823,7 +823,7 @@ mod tests {
             (16, 3, 5),
         ] {
             let data: Vec<F64> = (0..row_words * num_leaves)
-                .map(|i| F64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as u64 | 1))
+                .map(|i| F64((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1))
                 .collect();
             let want = merkle_tree_sequential(
                 data.chunks(row_words).map(|row| {
@@ -860,6 +860,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "every leaf absorbed")]
+    #[cfg_attr(target_arch = "wasm32", ignore = "needs unwinding; wasm32 panics abort")]
     fn a_missing_block_is_rejected() {
         let data = vec![F64::ZERO; 8 * 16];
         let builder = MerkleBuilder::new(16, 8, 8);
@@ -869,6 +870,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "a block absorbed twice")]
+    #[cfg_attr(target_arch = "wasm32", ignore = "needs unwinding; wasm32 panics abort")]
     fn a_repeated_block_is_rejected() {
         let data = vec![F64::ZERO; 8 * 16];
         let builder = MerkleBuilder::new(16, 8, 8);
