@@ -435,3 +435,64 @@ impl<H: DuplexSponge> Verifier for VerifierState<'_, H> {
         Self::is_hidden(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seeded xorshift stream of elements.
+    fn elements(seed: u64, n: usize) -> Vec<F192> {
+        let mut s = seed | 1;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        (0..n).map(|_| F192::new(next(), next(), next())).collect()
+    }
+
+    /// `eq(point, x)` at vertex `x`, straight from the definition: `prod_j (x_j ? r_j : 1 + r_j)`.
+    fn eq_at(point: &[F192], x: usize) -> F192 {
+        (point.iter().enumerate()).fold(F192::ONE, |acc, (j, &r)| {
+            acc * if x >> j & 1 == 1 { r } else { F192::ONE + r }
+        })
+    }
+
+    #[test]
+    fn eq_table_prefix_matches_the_definition_at_every_length() {
+        // Every length of every cube up to 2^6 vertices, powers of two or not, the empty prefix
+        // and the empty point included.
+        for n in 0..=6 {
+            let point = elements(0x5EED + n as u64, n);
+            let full = Native.eq_table(&point);
+            assert_eq!(full.len(), 1 << n);
+            for len in 0..=1usize << n {
+                let got = Native.eq_table_prefix(&point, len);
+                let want: Vec<F192> = (0..len).map(|x| eq_at(&point, x)).collect();
+                assert_eq!(got, want, "n={n} len={len}");
+                assert_eq!(got, full[..len], "n={n} len={len}: a prefix of the full table");
+            }
+        }
+        // Coordinates at the corners of the field: zero and one make most entries vanish.
+        let corners = [
+            F192::ZERO,
+            F192::ONE,
+            F192::ZERO,
+            F192::new(u64::MAX, u64::MAX, u64::MAX),
+            F192::ONE,
+        ];
+        for len in [0, 1, 3, 5, 7, 11, 17, 31, 32] {
+            let want: Vec<F192> = (0..len).map(|x| eq_at(&corners, x)).collect();
+            assert_eq!(Native.eq_table_prefix(&corners, len), want, "corners, len={len}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "needs unwinding; wasm32 panics abort")]
+    fn eq_table_prefix_refuses_more_than_the_cube() {
+        let point = elements(3, 3);
+        let past = std::panic::catch_unwind(|| Native.eq_table_prefix(&point, 9));
+        assert!(past.is_err());
+    }
+}

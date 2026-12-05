@@ -366,4 +366,85 @@ mod tests {
             assert_eq!(clmul_words::<Scalar>(a, b), software::clmul_words(a, b));
         }
     }
+
+    /// Every lane operation and kernel step of the `simd128` build, against the plain `u64`
+    /// lanes, bit for bit. Only the wasm32 test run (`.github/workflows/tzel-wasm32.yml`) has
+    /// [`Simd`]; natively the kernels run on [`Scalar`] only.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn simd_lanes_match_scalar() {
+        /// The lanes of every operation on `[a0, a1]` and `[b0, b1]`, in a fixed order.
+        #[target_feature(enable = "simd128")]
+        fn ops<V: Lanes>(a: [u64; 2], b: [u64; 2]) -> Vec<[u64; 2]> {
+            let (x, y) = (V::new(a[0], a[1]), V::new(b[0], b[1]));
+            let mut out = vec![
+                x.lanes(),
+                V::splat(a[0]).lanes(),
+                V::splat(b[1]).lanes(),
+                x.xor(y).lanes(),
+                x.and(y).lanes(),
+                x.or(y).lanes(),
+                x.mul(y).lanes(),
+                x.shl::<1>().lanes(),
+                x.shl::<3>().lanes(),
+                x.shl::<4>().lanes(),
+                x.shl::<63>().lanes(),
+                x.shr::<1>().lanes(),
+                x.shr::<60>().lanes(),
+                x.shr::<61>().lanes(),
+                x.shr::<63>().lanes(),
+                x.rev().lanes(),
+                y.rev().lanes(),
+                V::lo_lo(x, y).lanes(),
+                V::hi_hi(x, y).lanes(),
+                V::lo_hi(x, y).lanes(),
+                finish(bmul_raw(split(x), split(y))).lanes(),
+                finish(xor(split(x), split(y))).lanes(),
+                reduce2(x, y).lanes(),
+            ];
+            let (ra, rb) = with_reversed3x2::<V>([a[0], a[1], b[0]], [b[1], a[1], a[0]]);
+            out.extend(ra.iter().chain(&rb).map(|v| v.lanes()));
+            let (ra, k) = with_reversed3x1::<V>([a[0], b[0], a[1]], b[1]);
+            out.extend(ra.iter().chain([&k]).map(|v| v.lanes()));
+            out.extend(unreverse3([x, y, x.xor(y)]));
+            let [r0, r1, r2] = reduce3([x, y, x.and(y)]);
+            out.extend([[r0, r1], [r2, 0]]);
+            out
+        }
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let edge = [
+            0,
+            1,
+            u64::MAX,
+            1 << 63,
+            0x8000_0000_0000_0001,
+            0x0123_4567_89AB_CDEF,
+            M[0],
+            M[3],
+        ];
+        let mut words: Vec<u64> = edge.to_vec();
+        words.extend((0..64).map(|_| next()));
+        for &a0 in &words {
+            for &b1 in &words {
+                let (a, b) = ([a0, next()], [next(), b1]);
+                assert_eq!(ops::<Simd>(a, b), ops::<Scalar>(a, b), "a={a:x?} b={b:x?}");
+                assert_eq!(
+                    clmul_words_simd(a0, b1),
+                    software::clmul_words(a0, b1),
+                    "{a0:#x} * {b1:#x}"
+                );
+            }
+        }
+        for &a in &edge {
+            for &b in &edge {
+                assert_eq!(clmul_words_simd(a, b), software::clmul_words(a, b), "{a:#x} * {b:#x}");
+            }
+        }
+    }
 }

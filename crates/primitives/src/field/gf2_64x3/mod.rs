@@ -782,6 +782,48 @@ mod tests {
         }
     }
 
+    /// The dispatched products of the wasm32 build, which run the lane kernels on `simd128`,
+    /// against the scalar integer-multiply products and the same kernels on plain `u64` lanes.
+    /// Only the wasm32 test run (`.github/workflows/tzel-wasm32.yml`) takes these paths.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn simd_products_match_scalar() {
+        use crate::field::lanes::Scalar;
+        let mut rng = Rng::new(41);
+        let mut pairs = operand_pairs(43);
+        let pick = |rng: &mut Rng| match rng.next_u32() % 5 {
+            0 => 1u64 << (rng.next_u32() % 64),
+            1 => u64::MAX << (rng.next_u32() % 64),
+            2 => u64::MAX >> (rng.next_u32() % 64),
+            3 => 0x1111_1111_1111_1111 << (rng.next_u32() % 4),
+            _ => rng.next_u64(),
+        };
+        for _ in 0..20_000 {
+            let a = F192::new(pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            let b = F192::new(pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            pairs.push((a, b));
+        }
+        for (a, b) in pairs {
+            let want = software::mul_unreduced_bmul(a, b);
+            assert_eq!(software::mul_unreduced(a, b), want, "{a:?} * {b:?}");
+            assert_eq!(a.mul_unreduced(b), want, "{a:?} * {b:?}");
+            assert_eq!(software::mul(a, b), want.reduce(), "{a:?} * {b:?}");
+            assert_eq!(a * b, want.reduce(), "{a:?} * {b:?}");
+            assert_eq!(a * b, software::mul_lanes::<Scalar>(a, b), "{a:?} * {b:?}");
+            for k in [b.c0, b.c1, b.c2] {
+                let want = software::mul_base_unreduced_bmul(a, k);
+                assert_eq!(software::mul_base_unreduced(a, k), want, "{a:?} * {k:#x}");
+                assert_eq!(a.mul_base_unreduced(F64(k)), want, "{a:?} * {k:#x}");
+                assert_eq!(a.mul_base(F64(k)), want.reduce(), "{a:?} * {k:#x}");
+                assert_eq!(
+                    a.mul_base(F64(k)),
+                    software::mul_base_lanes::<Scalar>(a, k),
+                    "{a:?} * {k:#x}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn products_match_software() {
         for (a, b) in operand_pairs(2) {

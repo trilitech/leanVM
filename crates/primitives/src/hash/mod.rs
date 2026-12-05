@@ -471,6 +471,79 @@ mod tests {
         }
     }
 
+    /// BLAKE2s-256 of any length from RFC 7693 alone, on the portable compression: no `Hasher`,
+    /// no dispatched kernel.
+    fn rfc_hash(data: &[u8]) -> [u8; OUT_LEN] {
+        let mut h = PARAM_IV;
+        let n_blocks = data.len().div_ceil(BLOCK_LEN).max(1);
+        for b in 0..n_blocks {
+            let chunk = &data[(b * BLOCK_LEN).min(data.len())..((b + 1) * BLOCK_LEN).min(data.len())];
+            let mut block = [0u8; BLOCK_LEN];
+            block[..chunk.len()].copy_from_slice(chunk);
+            let last = b + 1 == n_blocks;
+            let t = if last { data.len() } else { (b + 1) * BLOCK_LEN };
+            compress_portable(&mut h, &block_words(&block), t as u64, last);
+        }
+        state_bytes(&h)
+    }
+
+    #[test]
+    fn random_mixed_updates_match_one_shot() {
+        // Invariant: any sequence of byte, word and zero updates, of any sizes, gives the digest
+        // of their concatenation. Seeded sequences of updates sized around the block, the
+        // buffer's held-back block and the whole-block fast path, empty ones included.
+        let mut rng = Rng::new(0x57EA);
+        let pool: Vec<u8> = (0..4096).map(|_| rng.next_u8()).collect();
+        for case in 0..1_500 {
+            let mut hasher = Hasher::new();
+            let mut whole: Vec<u8> = Vec::new();
+            let mut log = Vec::new();
+            let steps = rng.next_u32() % 12;
+            for _ in 0..steps {
+                let size = match rng.next_u32() % 8 {
+                    0 => 0,
+                    1 => BLOCK_LEN,
+                    2 => BLOCK_LEN + 1,
+                    3 => BLOCK_LEN - 1,
+                    4 => BLOCK_LEN * (1 + rng.next_u32() as usize % 5) + rng.next_u32() as usize % 3,
+                    5 => 1 + rng.next_u32() as usize % 8,
+                    _ => rng.next_u32() as usize % 300,
+                };
+                match rng.next_u32() % 4 {
+                    0 | 1 => {
+                        let start = rng.next_u32() as usize % (pool.len() - size);
+                        let bytes = &pool[start..start + size];
+                        hasher.update(bytes);
+                        whole.extend_from_slice(bytes);
+                        log.push(("bytes", size));
+                    }
+                    2 => {
+                        let words: Vec<u64> = (0..size / 8).map(|_| rng.next_u64()).collect();
+                        hasher.update_words(&words);
+                        whole.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+                        log.push(("words", size / 8));
+                    }
+                    _ => {
+                        let n = size * (1 + rng.next_u32() as usize % 4);
+                        hasher.update_zeros(n);
+                        whole.resize(whole.len() + n, 0);
+                        log.push(("zeros", n));
+                    }
+                }
+                // A digest taken midway leaves the state as it was.
+                if rng.next_u32().is_multiple_of(5) {
+                    assert_eq!(hasher.finalize(), hash(&whole), "case {case}, midway after {log:?}");
+                }
+            }
+            let got = hasher.finalize();
+            assert_eq!(got, hash(&whole), "case {case}: {log:?}");
+            assert_eq!(got, rfc_hash(&whole), "case {case}: {log:?}");
+        }
+        for len in [0usize, 1, 63, 64, 65, 128, 129, 1000] {
+            assert_eq!(hash(&pool[..len]), rfc_hash(&pool[..len]), "{len} bytes");
+        }
+    }
+
     #[test]
     fn word_and_zero_updates_match_bytes() {
         let words: Vec<u64> = (0..37u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
@@ -518,6 +591,9 @@ mod tests {
         check::<Scalar8>("scalar");
         // The four-lane backend the wasm32 build runs on `simd128`.
         check::<x4::X4<x4::Scalar4>>("x4");
+        // And on `simd128` itself, in the wasm32 test run.
+        #[cfg(target_arch = "wasm32")]
+        check::<x4::X4<x4::Simd4>>("x4 simd128");
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         check::<Avx2>("avx2");
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]

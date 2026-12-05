@@ -650,4 +650,61 @@ mod tests {
             );
         }
     }
+
+    /// `s_b(x) / s_b(2^b)`, the normalized subspace polynomial straight from its definition:
+    /// `s_b(x) = prod_(v < 2^b) (x + v)`, the product over the span of the first `b` basis vectors.
+    fn normalized_subspace_poly(b: usize, x: F192) -> F192 {
+        let s = |x: F192| (0..1u64 << b).fold(F192::ONE, |acc, v| acc * (x + F192::from(F64(v))));
+        s(x) * s(F192::from(F64(1 << b))).inv()
+    }
+
+    #[test]
+    fn padding_share_matches_the_definition_and_a_padded_fold() {
+        // Invariant: the share is `W_m(x + s) * sum_j g1[j] X_j(x)` for any fold length, the empty
+        // one, one and lengths off a power of two included, at domain points and off the domain.
+        let mut rng = Rng::new(0x5A4E);
+        for (log_msg_cols, log_inv_rate) in [(0, 1), (1, 1), (3, 1), (4, 2), (5, 1)] {
+            let padding = Padding::new(log_msg_cols, log_inv_rate);
+            let m = log_msg_cols;
+            let mut lens: Vec<usize> = vec![0, 1, 2, 3];
+            lens.extend([5, 6, 7, 9, 11, 13, 17, 23, 31]);
+            lens.extend([1 << m, (1 << m) - 1, (1 << m) / 2 + 1]);
+            lens.retain(|&n| n <= 1 << m);
+            lens.sort_unstable();
+            lens.dedup();
+            let domain = 1u64 << (m + log_inv_rate);
+            let mut xs: Vec<F192> = [0, 1, domain - 1, domain / 2 + 1].map(|q| F192::from(F64(q))).to_vec();
+            xs.extend(rng.ext_vec(3));
+            for &n in &lens {
+                let g1 = rng.ext_vec(n);
+                for &x in &xs {
+                    let got = padding.share(&mut Native, x, &g1);
+
+                    // The definition: `W_m(x + s) = W_m(x) + W_m(s)` with `s = 2^(m + r)`, and
+                    // `X_j(x)` the product of `W_b(x)` over the bits `b` of `j`.
+                    let w: Vec<F192> = (0..=m).map(|b| normalized_subspace_poly(b, x)).collect();
+                    let shift = normalized_subspace_poly(m, F192::from(F64(domain)));
+                    assert_eq!(F192::from(padding.shift), shift, "m={m}");
+                    let x_j = |j: usize| (0..m).filter(|b| j >> b & 1 == 1).fold(F192::ONE, |acc, b| acc * w[b]);
+                    let sum = (0..n).fold(F192::ZERO, |acc, j| acc + g1[j] * x_j(j));
+                    let want = (w[m] + shift) * sum;
+                    assert_eq!(got, want, "m={m} r={log_inv_rate} len={n} x={x:?}");
+
+                    // A fold of a full, zero-padded copy, the top bit of `j` at a time.
+                    let mut g = g1.clone();
+                    g.resize(n.next_power_of_two(), F192::ZERO);
+                    while g.len() > 1 {
+                        let half = g.len() / 2;
+                        let w_b = w[half.trailing_zeros() as usize];
+                        for j in 0..half {
+                            g[j] = g[j] + w_b * g[j + half];
+                        }
+                        g.truncate(half);
+                    }
+                    let folded = if n == 0 { F192::ZERO } else { (w[m] + shift) * g[0] };
+                    assert_eq!(got, folded, "padded fold, m={m} len={n}");
+                }
+            }
+        }
+    }
 }

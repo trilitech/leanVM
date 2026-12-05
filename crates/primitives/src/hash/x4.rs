@@ -364,3 +364,87 @@ impl<V: U32x4> Lanes32 for X4<V> {
         }
     }
 }
+
+/// The `simd128` lanes against the plain `u32` lanes. Only the wasm32 test run
+/// (`.github/workflows/tzel-wasm32.yml`) has [`Simd4`]; natively the kernels run on [`Scalar4`].
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+    use crate::test_util::Rng;
+
+    /// The lanes of every operation on `a` and `b`, and of `transpose4`, in a fixed order.
+    #[target_feature(enable = "simd128")]
+    fn ops<V: U32x4>(a: [u32; 4], b: [u32; 4], bytes: &[u8; 20]) -> Vec<[u32; 4]> {
+        let (x, y) = (V::new(a[0], a[1], a[2], a[3]), V::new(b[0], b[1], b[2], b[3]));
+        let mut stored = [0u8; 20];
+        // SAFETY: `bytes` and `stored` hold 20 bytes, so 16 from offset 1 or 3 are in bounds.
+        let (loaded, stored) = unsafe {
+            let l = V::load(bytes.as_ptr().add(1));
+            l.xor(y).store(stored.as_mut_ptr().add(3));
+            (l, stored)
+        };
+        let word = |i: usize| u32::from_le_bytes(stored[i..i + 4].try_into().unwrap());
+        let mut out = vec![
+            x.lanes(),
+            V::splat(a[2]).lanes(),
+            loaded.lanes(),
+            [word(3), word(7), word(11), word(15)],
+            [word(0) & 0xFF_FFFF, stored[19].into(), 0, 0],
+            x.add(y).lanes(),
+            x.xor(y).lanes(),
+            x.rotr::<16>().lanes(),
+            x.rotr::<12>().lanes(),
+            x.rotr::<8>().lanes(),
+            x.rotr::<7>().lanes(),
+            x.rot_lanes::<1>().lanes(),
+            x.rot_lanes::<2>().lanes(),
+            x.rot_lanes::<3>().lanes(),
+            V::zip_lo(x, y).lanes(),
+            V::zip_hi(x, y).lanes(),
+            V::lo_halves(x, y).lanes(),
+            V::hi_halves(x, y).lanes(),
+        ];
+        let z = x.add(y).rotr::<7>();
+        out.extend(transpose4(x, y, z, loaded).map(V::lanes));
+        out
+    }
+
+    #[test]
+    fn simd4_lanes_match_scalar4() {
+        let mut rng = Rng::new(51);
+        let edge = [0u32, 1, u32::MAX, 1 << 31, 0x8000_0001, 0x0123_4567];
+        for i in 0..4_000 {
+            let mut lanes = || -> [u32; 4] {
+                std::array::from_fn(|_| match rng.next_u32() % 4 {
+                    0 => edge[rng.next_u32() as usize % edge.len()],
+                    _ => rng.next_u32(),
+                })
+            };
+            let (a, b) = (lanes(), lanes());
+            let bytes: [u8; 20] = std::array::from_fn(|j| (i * 7 + j * 29) as u8);
+            assert_eq!(
+                ops::<Simd4>(a, b, &bytes),
+                ops::<Scalar4>(a, b, &bytes),
+                "a={a:x?} b={b:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn simd_compress_matches_scalar4_rows() {
+        // Counters around each 32-bit carry, both flags, random states and blocks.
+        let mut rng = Rng::new(53);
+        let mut counters = vec![0, 64, (1 << 32) - 64, (1 << 32) - 1, 1 << 32, u64::MAX - 63, u64::MAX];
+        counters.extend((0..500).map(|_| rng.next_u64()));
+        for t in counters {
+            for last in [false, true] {
+                let h: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
+                let m: [u32; 16] = std::array::from_fn(|_| rng.next_u32());
+                let (mut got, mut want) = (h, h);
+                compress_simd(&mut got, &m, t, last);
+                compress::<Scalar4>(&mut want, &m, t, last);
+                assert_eq!(got, want, "t={t} last={last}");
+            }
+        }
+    }
+}

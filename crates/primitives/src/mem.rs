@@ -168,4 +168,38 @@ mod tests {
         unsafe { copy_nonoverlapping(dst.as_mut_ptr(), src.as_ptr(), 40) };
         assert_eq!(dst[..], src[..40]);
     }
+
+    /// Every length up to a few vector blocks, from and to every offset within a vector, and
+    /// nothing written outside the destination: on wasm32 the `simd128` copy loop.
+    #[test]
+    fn copies_at_every_offset_and_length() {
+        const GUARD: u8 = 0xA5;
+        let src: Vec<u8> = (0..300u32).map(|i| (i * 131 + 7) as u8).collect();
+        for so in 0..16 {
+            for d in 0..16 {
+                for n in 0..=200 {
+                    let mut dst = vec![GUARD; 16 + 200 + 16];
+                    // SAFETY: `src[so..so + n]` and `dst[d..d + n]` are in bounds and distinct.
+                    unsafe { copy_nonoverlapping(dst.as_mut_ptr().add(d), src.as_ptr().add(so), n) };
+                    assert_eq!(dst[d..d + n], src[so..so + n], "so={so} d={d} n={n}");
+                    assert!(dst[..d].iter().all(|&b| b == GUARD), "below, so={so} d={d} n={n}");
+                    assert!(dst[d + n..].iter().all(|&b| b == GUARD), "above, so={so} d={d} n={n}");
+                }
+            }
+        }
+        // The slice forms at odd element offsets, for elements of a few sizes.
+        let words: Vec<u64> = (0..70u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let halves: Vec<u32> = (0..70u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+        for o in 0..5 {
+            for n in 0..60 {
+                let mut dst = vec![0u64; n + 3];
+                copy_slice(&mut dst[3..], &words[o..o + n]);
+                assert_eq!(dst[3..], words[o..o + n]);
+                assert_eq!(to_vec(&halves[o..o + n]), halves[o..o + n]);
+                let mut v: Vec<u32> = halves[..o].to_vec();
+                extend_from_slice(&mut v, &halves[o..o + n]);
+                assert_eq!(v, halves[..o + n]);
+            }
+        }
+    }
 }
