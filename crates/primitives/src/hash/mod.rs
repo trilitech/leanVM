@@ -10,7 +10,11 @@
 
 #[cfg(target_arch = "aarch64")]
 use arm::Neon;
-#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    target_arch = "aarch64",
+    target_arch = "wasm32"
+)))]
 use batch::Scalar8;
 use batch::{Lanes32, hash_many_with};
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f"), target_feature = "avx2"))]
@@ -22,6 +26,8 @@ mod batch;
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -32,7 +38,13 @@ type Backend = Avx512;
 type Backend = Avx2;
 #[cfg(target_arch = "aarch64")]
 type Backend = Neon;
-#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
+#[cfg(target_arch = "wasm32")]
+type Backend = wasm::Wasm4;
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    target_arch = "aarch64",
+    target_arch = "wasm32"
+)))]
 type Backend = Scalar8;
 
 /// BLAKE2s initial values: the SHA-256 IV.
@@ -96,17 +108,21 @@ pub const PARAM_IV: [u32; 8] = {
 ///
 /// The last-node flag stays zero: nothing here uses the tree mode.
 ///
-/// On x86-64 it is a register-allocated kernel, elsewhere the portable code.
+/// On x86-64 it is a register-allocated kernel, on wasm32 a `simd128` one, elsewhere the
+/// portable code.
 #[inline]
 pub fn compress(h: &mut [u32; 8], m: &[u32; 16], t: u64, last: bool) {
     #[cfg(target_arch = "x86_64")]
     x86::compress(h, m, t, last);
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "wasm32")]
+    wasm::compress(h, m, t, last);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
     compress_portable(h, m, t, last);
 }
 
-/// The compression as written in RFC 7693, and the reference the x86-64 kernel is checked against.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+/// The compression as written in RFC 7693, and the reference the x86-64 and wasm32 kernels are
+/// checked against.
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "wasm32"), allow(dead_code))]
 fn compress_portable(h: &mut [u32; 8], m: &[u32; 16], t: u64, last: bool) {
     let mut v = [0u32; 16];
     v[..8].copy_from_slice(h);

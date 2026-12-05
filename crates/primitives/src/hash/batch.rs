@@ -327,7 +327,10 @@ pub(super) unsafe fn compress_groups<S: Lanes32, const G: usize>(
 /// - `src` must be valid for `n_sets * G * WIDTH * len` bytes.
 /// - `out` must be valid for `n_sets * G * WIDTH * OUT_LEN` bytes.
 /// - `len` must be a nonzero multiple of 64.
+// On wasm32 the walk and the kernels inlined into it compile with `simd128`, which the
+// backend's intrinsics need to inline.
 #[inline(never)]
+#[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
 unsafe fn hash_sets<S: Lanes32, const G: usize>(
     src: *const u8,
     n_sets: usize,
