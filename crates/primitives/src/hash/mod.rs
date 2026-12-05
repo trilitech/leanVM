@@ -212,6 +212,37 @@ impl Hasher {
         self
     }
 
+    /// Absorb the little-endian bytes of `words`, as `update` of their concatenation would.
+    ///
+    /// On little-endian targets the words are their own bytes, so nothing is copied.
+    pub fn update_words(&mut self, words: &[u64]) -> &mut Self {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: a `u64` slice is valid for reads of its byte length, as bytes of any value
+            // are valid `u8`; on a little-endian target they are the words' little-endian bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words)) };
+            self.update(bytes)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for w in words {
+                self.update(&w.to_le_bytes());
+            }
+            self
+        }
+    }
+
+    /// Absorb `n` zero bytes, as `update(&vec![0; n])` would.
+    pub fn update_zeros(&mut self, mut n: usize) -> &mut Self {
+        const ZEROS: [u8; 1024] = [0; 1024];
+        while n > 0 {
+            let take = n.min(ZEROS.len());
+            self.update(&ZEROS[..take]);
+            n -= take;
+        }
+        self
+    }
+
     pub fn finalize(&self) -> [u8; OUT_LEN] {
         let mut h = self.h;
         let mut block = self.buf;
@@ -437,6 +468,19 @@ mod tests {
                 }
                 assert_eq!(h.finalize(), want, "{n} bytes in {split}-byte updates");
             }
+        }
+    }
+
+    #[test]
+    fn word_and_zero_updates_match_bytes() {
+        let words: Vec<u64> = (0..37u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for zeros in [0usize, 1, 64, 1023, 1024, 1025, 3000] {
+            let mut want = Hasher::new();
+            want.update(&bytes[..5]).update(&vec![0; zeros]).update(&bytes);
+            let mut got = Hasher::new();
+            got.update(&bytes[..5]).update_zeros(zeros).update_words(&words);
+            assert_eq!(got.finalize(), want.finalize(), "{zeros} zeros");
         }
     }
 

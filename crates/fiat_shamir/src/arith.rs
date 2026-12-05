@@ -132,17 +132,21 @@ pub trait Arith {
     /// `eq(point, x)` for the first `len` vertices `x`, lowest coordinate first, with no work for the others.
     fn eq_table_prefix(&mut self, point: &[Self::E], len: usize) -> Vec<Self::E> {
         assert!(len <= 1 << point.len(), "a prefix of the cube");
-        let mut table = vec![self.one()];
+        // Built in place at its final capacity: no regrowth, no staging vector to copy in.
+        let mut table = Vec::with_capacity(len.max(1));
+        table.push(self.one());
         for (i, &r) in point.iter().enumerate() {
+            let low = table.len();
             let need = len.min(2 << i);
-            let high: Vec<Self::E> = table[..need.saturating_sub(table.len())]
-                .iter()
-                .map(|&v| self.mul(v, r))
-                .collect();
-            for v in &mut table {
+            // The new high half from the old low entries, then the low entries themselves: the
+            // same operations in the same order as building the high half apart and appending it.
+            for j in 0..need.saturating_sub(low) {
+                let v = self.mul(table[j], r);
+                table.push(v);
+            }
+            for v in &mut table[..low] {
                 *v = self.times_one_plus(*v, r);
             }
-            table.extend(high);
         }
         table.truncate(len);
         table

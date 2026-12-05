@@ -214,6 +214,14 @@ impl Lookup {
         crate::leaf::stacked_bytecode_table(self.log_rows(Sizes::of(p)), &self.tuple(p))
     }
 
+    /// Absorb the table's length as a little-endian word, then its words' bytes, as
+    /// [`table`](Self::table) would give them, without building it.
+    pub fn hash_table(self, p: &RiscvProgram, h: &mut primitives::hash::Hasher) {
+        let kbc = self.log_rows(Sizes::of(p));
+        h.update(&(1u64 << (crate::leaf::N_BYTECODE_SELECTORS + kbc)).to_le_bytes());
+        crate::leaf::hash_stacked_bytecode_table(h, kbc, &self.tuple(p));
+    }
+
     /// The array's public columns over its entries, in tuple order after the address.
     pub fn columns(self, p: &RiscvProgram) -> Vec<Vec<F64>> {
         match self {

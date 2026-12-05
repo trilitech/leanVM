@@ -146,7 +146,22 @@ impl Padding {
         let w_m = ar.mul_const(s, F192::from(inverses[m]));
         let w_m = ar.add_const(w_m, F192::from(self.shift));
         // sum_j g1[j] X_j(x), folding the top bit of j at a time: X_j is the product of W_b over the bits b of j.
-        let mut g = g1.to_vec();
+        // The first fold reads `g1` in place and keeps only its low half, rather than folding a
+        // full copy: the same operations in the same order, without copying `g1` whole.
+        let mut g = if g1.len() > 1 {
+            let half = g1.len().next_power_of_two() >> 1;
+            let w_b = w[half.trailing_zeros() as usize];
+            let mut g = Vec::with_capacity(half);
+            for j in 0..half {
+                g.push(match g1.get(j + half) {
+                    Some(&hi) => ar.mul_add(w_b, hi, g1[j]),
+                    None => g1[j],
+                });
+            }
+            g
+        } else {
+            g1.to_vec()
+        };
         while g.len() > 1 {
             let half = g.len().next_power_of_two() >> 1;
             let w_b = w[half.trailing_zeros() as usize];

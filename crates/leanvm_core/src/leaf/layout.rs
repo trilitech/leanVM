@@ -178,6 +178,8 @@ pub const BYTECODE_PUBLIC_SLOT: usize = 2;
 /// The stacked bytecode polynomial as a dense table: the public encoding columns of a
 /// `2^kbc`-entry tuple at their tuple coordinates, padded to sixteen selector slots.
 /// The program's digest is taken over it ([`crate::cpu::Program`]).
+///
+/// [`hash_stacked_bytecode_table`] absorbs the same table without building it.
 pub fn stacked_bytecode_table(kbc: usize, coords: &[Coord]) -> Vec<F64> {
     let mut table = vec![F64::ZERO; 1 << (N_BYTECODE_SELECTORS + kbc)];
     for (slot, c) in coords.iter().enumerate() {
@@ -189,4 +191,66 @@ pub fn stacked_bytecode_table(kbc: usize, coords: &[Coord]) -> Vec<F64> {
         }
     }
     table
+}
+
+/// Absorb the little-endian bytes of [`stacked_bytecode_table`]`(kbc, coords)` into `h`, slot by
+/// slot, without building the table: its zero slots are absorbed as zeros and its columns straight
+/// from their words. In the wasm32 PVM the table is megabytes, and filling and copying memory cost
+/// over 40 ticks a byte there.
+pub fn hash_stacked_bytecode_table(h: &mut primitives::hash::Hasher, kbc: usize, coords: &[Coord]) {
+    let mut slots: [Option<&[F64]>; 1 << N_BYTECODE_SELECTORS] = [None; 1 << N_BYTECODE_SELECTORS];
+    for (slot, c) in coords.iter().enumerate() {
+        if let Coord::Public(PublicColumn { values: vals, .. }) = c {
+            assert!(slot >= BYTECODE_PUBLIC_SLOT, "the program's columns follow the address");
+            assert!(slot < 1 << N_BYTECODE_SELECTORS, "a public slot is a tuple coordinate");
+            assert_eq!(vals.len(), 1 << kbc);
+            slots[slot] = Some(vals);
+        }
+    }
+    for slot in slots {
+        match slot {
+            // SAFETY: `F64` is a transparent `u64`.
+            Some(vals) => {
+                h.update_words(unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u64>(), vals.len()) })
+            }
+            None => h.update_zeros(8 << kbc),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::leaf::{Coord, PublicColumn};
+    use primitives::hash::Hasher;
+    use std::sync::Arc;
+
+    /// The streamed table digest is the digest of the built table's bytes.
+    #[test]
+    fn streamed_table_hash_matches_built_table() {
+        for kbc in [0usize, 1, 3, 6] {
+            let column = |seed: u64| {
+                let words = (0..1u64 << kbc)
+                    .map(|i| F64((i + 1).wrapping_mul(seed) ^ (seed << 7)))
+                    .collect();
+                Coord::Public(PublicColumn::new(Arc::new(words)))
+            };
+            let mut coords = vec![Coord::Const(F64(5)), Coord::IntIndex { base: F64(0), shift: 2 }];
+            coords.extend((0..9).map(|k| {
+                if k % 3 == 2 {
+                    Coord::Const(F64(k))
+                } else {
+                    column(0x9E37_79B9 + k)
+                }
+            }));
+            let table = stacked_bytecode_table(kbc, &coords);
+            let bytes: Vec<u8> = table.iter().flat_map(|w| w.0.to_le_bytes()).collect();
+            let mut want = Hasher::new();
+            want.update(b"x").update(&bytes);
+            let mut got = Hasher::new();
+            got.update(b"x");
+            hash_stacked_bytecode_table(&mut got, kbc, &coords);
+            assert_eq!(got.finalize(), want.finalize(), "kbc={kbc}");
+        }
+    }
 }

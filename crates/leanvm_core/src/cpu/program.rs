@@ -485,23 +485,19 @@ impl Program {
     ///
     /// Every variable-length part is length-framed, so the preimage parses one way.
     fn digest_of(rv: &RiscvProgram) -> [u8; 32] {
-        let bytes = |words: &[u64]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        let table = Lookup::Bytecode.table(rv);
-        let table_bytes: Vec<u8> = table.iter().flat_map(|w| w.0.to_le_bytes()).collect();
-
-        // The domain, the bytecode table, then the scalars and the image.
+        // The domain, the bytecode table (its length, then its words), then the scalars and the
+        // image, every word little-endian. The table is streamed, never built.
         let mut h = Hasher::new();
         h.update(Self::DIGEST_DOMAIN);
-        h.update(&bytes(&[table.len() as u64]));
-        h.update(&table_bytes);
-        h.update(&bytes(&[
+        Lookup::Bytecode.hash_table(rv, &mut h);
+        h.update_words(&[
             rv.entry_pc(),
             rv.halt_pc(),
             rv.log_ram() as u64,
             rv.log_advice() as u64,
             rv.image().len() as u64,
-        ]));
-        h.update(&bytes(rv.image()));
+        ]);
+        h.update_words(rv.image());
         h.finalize()
     }
 }
