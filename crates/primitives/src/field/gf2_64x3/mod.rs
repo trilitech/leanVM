@@ -81,7 +81,12 @@ impl F192 {
         {
             aarch64::mul_base(self, k)
         }
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+        // The reduction stays in the vector lanes.
+        #[cfg(target_arch = "wasm32")]
+        {
+            software::simd::mul_base(self, k.0)
+        }
+        #[cfg(not(any(all(target_arch = "aarch64", target_feature = "aes"), target_arch = "wasm32")))]
         {
             self.mul_base_unreduced(k).reduce()
         }
@@ -771,6 +776,7 @@ mod tests {
             assert_eq!(software::mul_lanes::<Scalar>(a, b), got.reduce(), "{a:?} * {b:?}");
             for k in [b.c0, b.c1, b.c2] {
                 let got = F192Unreduced::from_words(software::mul_base_unreduced_lanes::<Scalar>(a, k));
+                assert_eq!(software::mul_base_lanes::<Scalar>(a, k), got.reduce(), "{a:?} * {k:#x}");
                 assert_eq!(got, software::mul_base_unreduced_bmul(a, k), "{a:?} * {k:#x}");
             }
         }

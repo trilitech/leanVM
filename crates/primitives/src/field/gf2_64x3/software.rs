@@ -142,19 +142,33 @@ fn products_lanes<V: Lanes>(a: F192, b: F192) -> [V; 3] {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn mul_base_unreduced_lanes<V: Lanes>(a: F192, k: u64) -> [[u64; 2]; 3] {
+    unreverse3(base_products_lanes::<V>(a, k))
+}
+
+/// The reduced mixed product on two-lane vectors, reduced in the lanes.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn mul_base_lanes<V: Lanes>(a: F192, k: u64) -> F192 {
+    let [c0, c1, c2] = reduce3(base_products_lanes::<V>(a, k));
+    F192 { c0, c1, c2 }
+}
+
+/// The three products `a_i * k` as finished lane products `[lo, z]`.
+#[inline(always)]
+fn base_products_lanes<V: Lanes>(a: F192, k: u64) -> [V; 3] {
     let ([a0, a1, a2], kk) = with_reversed3x1::<V>([a.c0, a.c1, a.c2], k);
     let kl = lanes::split(kk);
-    unreverse3([
+    [
         finish(lanes::bmul_raw(lanes::split(a0), kl)),
         finish(lanes::bmul_raw(lanes::split(a1), kl)),
         finish(lanes::bmul_raw(lanes::split(a2), kl)),
-    ])
+    ]
 }
 
 /// The lane kernels on wasm32 `simd128`.
 #[cfg(target_arch = "wasm32")]
-mod simd {
-    use super::{F192, F192Unreduced, mul_base_unreduced_lanes, mul_lanes, mul_unreduced_lanes};
+pub(super) mod simd {
+    use super::{F192, F192Unreduced, mul_base_lanes, mul_base_unreduced_lanes, mul_lanes, mul_unreduced_lanes};
     use crate::field::lanes::Simd;
 
     #[target_feature(enable = "simd128")]
@@ -165,6 +179,11 @@ mod simd {
     #[target_feature(enable = "simd128")]
     pub(super) fn mul(a: F192, b: F192) -> F192 {
         mul_lanes::<Simd>(a, b)
+    }
+
+    #[target_feature(enable = "simd128")]
+    pub(crate) fn mul_base(a: F192, k: u64) -> F192 {
+        mul_base_lanes::<Simd>(a, k)
     }
 
     #[target_feature(enable = "simd128")]
