@@ -40,8 +40,10 @@ pub(crate) trait Lanes: Copy {
     fn or(self, o: Self) -> Self;
     /// Lane-wise wrapping 64-bit integer product.
     fn mul(self, o: Self) -> Self;
-    /// Lane-wise logical right shift by one.
-    fn shr1(self) -> Self;
+    /// Lane-wise logical left shift by `N < 64`.
+    fn shl<const N: u32>(self) -> Self;
+    /// Lane-wise logical right shift by `N < 64`.
+    fn shr<const N: u32>(self) -> Self;
     /// Lane-wise 64-bit bit reversal.
     fn rev(self) -> Self;
     /// `[a[0], b[0]]`.
@@ -87,8 +89,12 @@ impl Lanes for Scalar {
         Self([self.0[0].wrapping_mul(o.0[0]), self.0[1].wrapping_mul(o.0[1])])
     }
     #[inline(always)]
-    fn shr1(self) -> Self {
-        Self([self.0[0] >> 1, self.0[1] >> 1])
+    fn shl<const N: u32>(self) -> Self {
+        Self([self.0[0] << N, self.0[1] << N])
+    }
+    #[inline(always)]
+    fn shr<const N: u32>(self) -> Self {
+        Self([self.0[0] >> N, self.0[1] >> N])
     }
     #[inline(always)]
     fn rev(self) -> Self {
@@ -160,8 +166,12 @@ mod simd {
             Self(i64x2_mul(self.0, o.0))
         }
         #[inline(always)]
-        fn shr1(self) -> Self {
-            Self(u64x2_shr(self.0, 1))
+        fn shl<const N: u32>(self) -> Self {
+            Self(i64x2_shl(self.0, N))
+        }
+        #[inline(always)]
+        fn shr<const N: u32>(self) -> Self {
+            Self(u64x2_shr(self.0, N))
         }
         /// Reverse the bytes of each lane, then the bits of each byte by nibble lookups.
         #[inline(always)]
@@ -274,13 +284,32 @@ pub(crate) fn with_reversed3x1<V: Lanes>(a: [u64; 3], k: u64) -> ([V; 3], V) {
 /// [`bmul_finish_rev`](super::gf2_64::software::bmul_finish_rev).
 #[inline(always)]
 pub(crate) fn unreverse3<V: Lanes>(f: [V; 3]) -> [[u64; 2]; 3] {
-    let h01 = V::hi_hi(f[0], f[1]).rev().shr1();
-    let h2 = f[2].rev().shr1();
+    let h01 = V::hi_hi(f[0], f[1]).rev().shr::<1>();
+    let h2 = f[2].rev().shr::<1>();
     [
         V::lo_lo(f[0], h01).lanes(),
         V::lo_hi(f[1], h01).lanes(),
         V::lo_hi(f[2], h2).lanes(),
     ]
+}
+
+/// [`reduce_words`](super::gf2_64::reduce_words) lane-wise: each lane's `lo + hi * x^64`
+/// reduced modulo `x^64 + x^4 + x^3 + x + 1`.
+#[inline(always)]
+pub(crate) fn reduce2<V: Lanes>(lo: V, hi: V) -> V {
+    let v = hi.xor(hi.shr::<63>()).xor(hi.shr::<61>()).xor(hi.shr::<60>());
+    lo.xor(v).xor(v.shl::<1>()).xor(v.shl::<3>()).xor(v.shl::<4>())
+}
+
+/// Three finished lane products `[lo, z]` (as for [`unreverse3`]) reduced to three base-field
+/// words, two coefficients to a vector.
+#[inline(always)]
+pub(crate) fn reduce3<V: Lanes>(f: [V; 3]) -> [u64; 3] {
+    let h01 = V::hi_hi(f[0], f[1]).rev().shr::<1>();
+    let h2 = f[2].rev().shr::<1>();
+    let [r0, r1] = reduce2(V::lo_lo(f[0], f[1]), h01).lanes();
+    let r2 = reduce2(f[2], V::hi_hi(h2, h2)).lanes()[0];
+    [r0, r1, r2]
 }
 
 /// 64x64 carry-less product as `[low, high]` words.
@@ -290,7 +319,7 @@ pub(crate) fn clmul_words<V: Lanes>(a: u64, b: u64) -> [u64; 2] {
     let ab = V::new(a, b);
     let r = ab.rev();
     let f = finish(bmul_raw(split(V::lo_lo(ab, r)), split(V::hi_hi(ab, r))));
-    [f.lanes()[0], f.rev().shr1().lanes()[1]]
+    [f.lanes()[0], f.rev().shr::<1>().lanes()[1]]
 }
 
 /// [`clmul_words`] on wasm32 `simd128`.

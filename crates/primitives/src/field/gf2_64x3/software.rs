@@ -7,7 +7,7 @@
 
 use super::{F192, F192Unreduced};
 use crate::field::gf2_64::software::{Classes, bmul_finish, bmul_finish_rev, bmul_raw, split, xor};
-use crate::field::lanes::{self, Lanes, finish, unreverse3, with_reversed3x1, with_reversed3x2};
+use crate::field::lanes::{self, Lanes, finish, reduce3, unreverse3, with_reversed3x1, with_reversed3x2};
 
 /// Karatsuba over the three coefficients: six base products instead of nine.
 ///
@@ -110,6 +110,20 @@ pub(crate) fn mul_base_unreduced_bmul(a: F192, k: u64) -> F192Unreduced {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn mul_unreduced_lanes<V: Lanes>(a: F192, b: F192) -> [[u64; 2]; 3] {
+    unreverse3(products_lanes::<V>(a, b))
+}
+
+/// [`mul`] on two-lane vectors: [`mul_unreduced_lanes`] with the reduction done in the lanes.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn mul_lanes<V: Lanes>(a: F192, b: F192) -> F192 {
+    let [c0, c1, c2] = reduce3(products_lanes::<V>(a, b));
+    F192 { c0, c1, c2 }
+}
+
+/// The three y-folded coefficients of `a * b` as finished lane products `[lo, z]`.
+#[inline(always)]
+fn products_lanes<V: Lanes>(a: F192, b: F192) -> [V; 3] {
     let ([a0, a1, a2], [b0, b1, b2]) = with_reversed3x2::<V>([a.c0, a.c1, a.c2], [b.c0, b.c1, b.c2]);
     // No `array::map` here or below: it may stay an outlined call compiled without `simd128`.
     let [a0, a1, a2] = [lanes::split(a0), lanes::split(a1), lanes::split(a2)];
@@ -121,7 +135,7 @@ pub(crate) fn mul_unreduced_lanes<V: Lanes>(a: F192, b: F192) -> [[u64; 2]; 3] {
     let k02 = finish(lanes::bmul_raw(lanes::xor(a0, a2), lanes::xor(b0, b2)));
     let k12 = finish(lanes::bmul_raw(lanes::xor(a1, a2), lanes::xor(b1, b2)));
     let p01 = p0.xor(p1);
-    unreverse3([p01.xor(p2).xor(k12), p0.xor(k01).xor(k12), p01.xor(k02)])
+    [p01.xor(p2).xor(k12), p0.xor(k01).xor(k12), p01.xor(k02)]
 }
 
 /// [`mul_base_unreduced`] as `[low, high]` words per coefficient, on two-lane vectors.
@@ -140,7 +154,7 @@ pub(crate) fn mul_base_unreduced_lanes<V: Lanes>(a: F192, k: u64) -> [[u64; 2]; 
 /// The lane kernels on wasm32 `simd128`.
 #[cfg(target_arch = "wasm32")]
 mod simd {
-    use super::{F192, F192Unreduced, mul_base_unreduced_lanes, mul_unreduced_lanes};
+    use super::{F192, F192Unreduced, mul_base_unreduced_lanes, mul_lanes, mul_unreduced_lanes};
     use crate::field::lanes::Simd;
 
     #[target_feature(enable = "simd128")]
@@ -149,13 +163,27 @@ mod simd {
     }
 
     #[target_feature(enable = "simd128")]
+    pub(super) fn mul(a: F192, b: F192) -> F192 {
+        mul_lanes::<Simd>(a, b)
+    }
+
+    #[target_feature(enable = "simd128")]
     pub(super) fn mul_base_unreduced(a: F192, k: u64) -> F192Unreduced {
         F192Unreduced::from_words(mul_base_unreduced_lanes::<Simd>(a, k))
     }
 }
 
+/// The reduced product. On wasm32 the lane kernel [`mul_lanes`] on `simd128`.
+#[inline]
 pub fn mul(a: F192, b: F192) -> F192 {
-    mul_unreduced(a, b).reduce()
+    #[cfg(target_arch = "wasm32")]
+    {
+        simd::mul(a, b)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        mul_unreduced(a, b).reduce()
+    }
 }
 
 /// The previous schoolbook product on the bit-serial 64x64 product, kept as a reference.
