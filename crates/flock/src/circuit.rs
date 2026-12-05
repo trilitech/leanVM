@@ -22,7 +22,7 @@
 use std::ops::Range;
 
 use primitives::bits::transpose_64x64;
-use primitives::field::F192;
+use primitives::field::{F192, F192Unreduced};
 
 use crate::lincheck::LincheckCircuit;
 use crate::reduction::Block;
@@ -712,6 +712,27 @@ impl LincheckCircuit for Circuit {
         let (ra, rb) = self.row_values(w);
         Some((u.iter().zip(ra.iter().zip(&rb))).fold(F192::ZERO, |acc, (&u, (&a, &b))| acc + u * (a + alpha * b)))
     }
+
+    /// `sum_hi u_hi[hi] sum_lo u_lo[lo] (ra + alpha rb)[lo + hi u_lo.len()]`, as
+    /// `sum_hi u_hi[hi] (sum_lo u_lo[lo] ra) + alpha sum_hi u_hi[hi] (sum_lo u_lo[lo] rb)`.
+    ///
+    /// Two products a row, against three for multiplying out `u` and taking
+    /// [`bilinear_form`](Self::bilinear_form); each block's sums reduce once.
+    fn bilinear_form_split(&self, alpha: F192, u_hi: &[F192], u_lo: &[F192], w: &[F192]) -> Option<F192> {
+        let (ra, rb) = self.row_values(w);
+        let n = u_lo.len();
+        let (mut sum_a, mut sum_b) = (F192Unreduced::ZERO, F192Unreduced::ZERO);
+        for (&h, (ra, rb)) in u_hi.iter().zip(ra.chunks(n).zip(rb.chunks(n))) {
+            let (mut block_a, mut block_b) = (F192Unreduced::ZERO, F192Unreduced::ZERO);
+            for (&l, (&a, &b)) in u_lo.iter().zip(ra.iter().zip(rb)) {
+                block_a ^= l.mul_unreduced(a);
+                block_b ^= l.mul_unreduced(b);
+            }
+            sum_a ^= h.mul_unreduced(block_a.reduce());
+            sum_b ^= h.mul_unreduced(block_b.reduce());
+        }
+        Some(sum_a.reduce() + alpha * sum_b.reduce())
+    }
 }
 
 #[cfg(test)]
@@ -791,6 +812,38 @@ mod tests {
             assert!(walk.z == sliced.z, "z, round {round}");
             assert!(walk.az == sliced.az, "A z, round {round}");
             assert!(walk.bz == sliced.bz, "B z, round {round}");
+        }
+    }
+
+    #[test]
+    fn split_bilinear_form_is_the_form_and_the_marginal() {
+        // Invariant: the form with its row weights split into two factors is the form with them
+        // multiplied out, and the marginal's inner product with the column weights.
+        use crate::lincheck::LincheckCircuit;
+        let mut rng = Rng::new(0x5B11);
+        for round in 0..20 {
+            let circuit = random_circuit(&mut rng);
+            let k = circuit.n_cols();
+            let n_lo = 1 << (round % 4);
+            let (u_hi, u_lo): (Vec<F192>, Vec<F192>) = (
+                (0..k / n_lo).map(|_| rng.ext()).collect(),
+                (0..n_lo).map(|_| rng.ext()).collect(),
+            );
+            let u: Vec<F192> = u_hi.iter().flat_map(|&h| u_lo.iter().map(move |&l| l * h)).collect();
+            let w: Vec<F192> = (0..k).map(|_| rng.ext()).collect();
+            let alpha = rng.ext();
+            let want = circuit.bilinear_form(alpha, &u, &w).unwrap();
+            assert_eq!(
+                circuit.bilinear_form_split(alpha, &u_hi, &u_lo, &w),
+                Some(want),
+                "round {round}"
+            );
+            let marginal = circuit.fold_alpha_batched(alpha, &u);
+            assert_eq!(
+                primitives::multilinear::inner_product(&marginal, &w),
+                want,
+                "round {round}"
+            );
         }
     }
 }

@@ -100,6 +100,15 @@ pub trait LincheckCircuit: Sync {
     fn bilinear_form(&self, _alpha: F192, _u: &[F192], _w: &[F192]) -> Option<F192> {
         None
     }
+
+    /// [`bilinear_form`](Self::bilinear_form) with `u` given as the outer product of `u_hi` and
+    /// `u_lo`, `u[i_lo + i_hi u_lo.len()] = u_lo[i_lo] * u_hi[i_hi]`.
+    ///
+    /// A walk can sum each `u_hi` block against `u_lo` and scale it once, rather than multiply out
+    /// `u` first. By default `u` is multiplied out.
+    fn bilinear_form_split(&self, alpha: F192, u_hi: &[F192], u_lo: &[F192], w: &[F192]) -> Option<F192> {
+        self.bilinear_form(alpha, &outer_product(u_hi, u_lo), w)
+    }
 }
 
 /// A claim point with a univariate-skip coordinate.
@@ -581,11 +590,15 @@ impl MatrixForm {
     /// Any other folds its matrices into the batched marginal, then takes one inner product.
     pub fn evaluate(&self, circuit: &dyn LincheckCircuit) -> F192 {
         let k_skip = self.s_hat_v.len().ilog2() as usize;
-        let eq_inner = build_quirky_eq_table(self.z_skip, &self.x_inner_rest, k_skip);
+        // The row weights are `build_quirky_eq_table`'s, kept as their two factors.
+        let (eq_hi, lagrange) = (eq_table(&self.x_inner_rest), skip_lagrange_weights(k_skip, self.z_skip));
         let w_col = outer_product(&eq_table(&self.r_inner_rest), &self.s_hat_v);
         circuit
-            .bilinear_form(self.alpha, &eq_inner, &w_col)
-            .unwrap_or_else(|| inner_product(&circuit.fold_alpha_batched(self.alpha, &eq_inner), &w_col))
+            .bilinear_form_split(self.alpha, &eq_hi, &lagrange, &w_col)
+            .unwrap_or_else(|| {
+                let eq_inner = outer_product(&eq_hi, &lagrange);
+                inner_product(&circuit.fold_alpha_batched(self.alpha, &eq_inner), &w_col)
+            })
     }
 
     /// The form's weight on each bit slice, so that its value is `sum_i s_hat_v[i] * weights[i]`.
