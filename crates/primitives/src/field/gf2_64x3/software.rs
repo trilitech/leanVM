@@ -7,7 +7,7 @@
 
 use super::{F192, F192Unreduced};
 use crate::field::gf2_64::software::{Classes, bmul_finish, bmul_finish_rev, bmul_raw, split, xor};
-use crate::field::lanes::{self, Lanes, finish, unreverse3, with_reversed3};
+use crate::field::lanes::{self, Lanes, finish, unreverse3, with_reversed3x1, with_reversed3x2};
 
 /// Karatsuba over the three coefficients: six base products instead of nine.
 ///
@@ -104,35 +104,32 @@ pub(crate) fn mul_base_unreduced_bmul(a: F192, k: u64) -> F192Unreduced {
 /// hold each operand coefficient and its bit reversal (see [`crate::field::lanes`]).
 ///
 /// The same Karatsuba as [`karatsuba`], each base product computed once for both of its words:
-/// lane 0 of a vector product is the low word, lane 1 the high word reversed.
+/// lane 0 of a vector product is the low word, lane 1 the high word reversed. Each product is
+/// masked down to one vector before the Karatsuba sums, which then cost one XOR each rather than
+/// one per bit class.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn mul_unreduced_lanes<V: Lanes>(a: F192, b: F192) -> [[u64; 2]; 3] {
+    let ([a0, a1, a2], [b0, b1, b2]) = with_reversed3x2::<V>([a.c0, a.c1, a.c2], [b.c0, b.c1, b.c2]);
     // No `array::map` here or below: it may stay an outlined call compiled without `simd128`.
-    let [a0, a1, a2] = with_reversed3::<V>(a.c0, a.c1, a.c2);
-    let [b0, b1, b2] = with_reversed3::<V>(b.c0, b.c1, b.c2);
     let [a0, a1, a2] = [lanes::split(a0), lanes::split(a1), lanes::split(a2)];
     let [b0, b1, b2] = [lanes::split(b0), lanes::split(b1), lanes::split(b2)];
-    let p0 = lanes::bmul_raw(a0, b0);
-    let p1 = lanes::bmul_raw(a1, b1);
-    let p2 = lanes::bmul_raw(a2, b2);
-    let k01 = lanes::bmul_raw(lanes::xor(a0, a1), lanes::xor(b0, b1));
-    let k02 = lanes::bmul_raw(lanes::xor(a0, a2), lanes::xor(b0, b2));
-    let k12 = lanes::bmul_raw(lanes::xor(a1, a2), lanes::xor(b1, b2));
-    let p01 = lanes::xor(p0, p1);
-    let y0 = lanes::xor(lanes::xor(p01, p2), k12);
-    let y1 = lanes::xor(lanes::xor(p0, k01), k12);
-    let y2 = lanes::xor(p01, k02);
-    unreverse3([finish(y0), finish(y1), finish(y2)])
+    let p0 = finish(lanes::bmul_raw(a0, b0));
+    let p1 = finish(lanes::bmul_raw(a1, b1));
+    let p2 = finish(lanes::bmul_raw(a2, b2));
+    let k01 = finish(lanes::bmul_raw(lanes::xor(a0, a1), lanes::xor(b0, b1)));
+    let k02 = finish(lanes::bmul_raw(lanes::xor(a0, a2), lanes::xor(b0, b2)));
+    let k12 = finish(lanes::bmul_raw(lanes::xor(a1, a2), lanes::xor(b1, b2)));
+    let p01 = p0.xor(p1);
+    unreverse3([p01.xor(p2).xor(k12), p0.xor(k01).xor(k12), p01.xor(k02)])
 }
 
 /// [`mul_base_unreduced`] as `[low, high]` words per coefficient, on two-lane vectors.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn mul_base_unreduced_lanes<V: Lanes>(a: F192, k: u64) -> [[u64; 2]; 3] {
-    let kk = V::splat(k);
-    let kl = lanes::split(V::lo_hi(kk, kk.rev()));
-    let [a0, a1, a2] = with_reversed3::<V>(a.c0, a.c1, a.c2);
+    let ([a0, a1, a2], kk) = with_reversed3x1::<V>([a.c0, a.c1, a.c2], k);
+    let kl = lanes::split(kk);
     unreverse3([
         finish(lanes::bmul_raw(lanes::split(a0), kl)),
         finish(lanes::bmul_raw(lanes::split(a1), kl)),

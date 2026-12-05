@@ -239,15 +239,32 @@ pub(crate) fn finish<V: Lanes>(z: Classes<V>) -> V {
         .or(z[3].and(V::splat(M[3])))
 }
 
-/// `[x, rev(x)]` for each word of `[x0, x1]` and for `x2`: the lane layout whose product has the
+/// `[x, rev(x)]` for each coefficient of `a` and of `b`: the lane layout whose product has the
 /// low word of the carry-less product in lane 0 and the high word, reversed, in lane 1.
+///
+/// Three vector reversals for the six words: `[a0, a1]`, `[b0, b1]` and `[a2, b2]`.
 #[inline(always)]
-pub(crate) fn with_reversed3<V: Lanes>(x0: u64, x1: u64, x2: u64) -> [V; 3] {
-    let x01 = V::new(x0, x1);
-    let r01 = x01.rev();
-    let x22 = V::splat(x2);
-    let r22 = x22.rev();
-    [V::lo_lo(x01, r01), V::hi_hi(x01, r01), V::lo_hi(x22, r22)]
+pub(crate) fn with_reversed3x2<V: Lanes>(a: [u64; 3], b: [u64; 3]) -> ([V; 3], [V; 3]) {
+    let a01 = V::new(a[0], a[1]);
+    let b01 = V::new(b[0], b[1]);
+    let ab2 = V::new(a[2], b[2]);
+    let (ra01, rb01, rab2) = (a01.rev(), b01.rev(), ab2.rev());
+    (
+        [V::lo_lo(a01, ra01), V::hi_hi(a01, ra01), V::lo_lo(ab2, rab2)],
+        [V::lo_lo(b01, rb01), V::hi_hi(b01, rb01), V::hi_hi(ab2, rab2)],
+    )
+}
+
+/// `[x, rev(x)]` for each coefficient of `a` and for `k`, in two vector reversals.
+#[inline(always)]
+pub(crate) fn with_reversed3x1<V: Lanes>(a: [u64; 3], k: u64) -> ([V; 3], V) {
+    let a01 = V::new(a[0], a[1]);
+    let a2k = V::new(a[2], k);
+    let (ra01, ra2k) = (a01.rev(), a2k.rev());
+    (
+        [V::lo_lo(a01, ra01), V::hi_hi(a01, ra01), V::lo_lo(a2k, ra2k)],
+        V::hi_hi(a2k, ra2k),
+    )
 }
 
 /// Three finished lane products `[lo, z]` as `[lo, hi]` words.
