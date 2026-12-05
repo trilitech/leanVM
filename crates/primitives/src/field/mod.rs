@@ -46,6 +46,10 @@ pub fn powers(x: F192, n: usize) -> Vec<F192> {
 /// A table's tag in the bytecode is `g` raised to its index.
 #[inline]
 pub fn g_pow(i: usize) -> F64 {
+    // Below 64, `x^i` is the monomial itself: no product, no reduction.
+    if i < 64 {
+        return F64(1 << i);
+    }
     let mut result = F64::ONE;
     let mut base = G; // x = g
     let mut e = i;
@@ -73,4 +77,20 @@ pub fn int_index_mle(base: F64, shift: u32, zeta: &[F192]) -> F192 {
     zeta.iter().enumerate().fold(F192::from(base), |acc, (k, z)| {
         acc + z.mul_base(F64(1 << (k as u32 + shift)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{F64, G, g_pow};
+
+    /// The monomial shortcut agrees with repeated multiplication by `g`, across the wrap at 64.
+    #[test]
+    fn g_pow_matches_repeated_products() {
+        let mut p = F64::ONE;
+        for i in 0..300 {
+            assert_eq!(g_pow(i), p, "g^{i}");
+            p *= G;
+        }
+        assert_eq!(g_pow(1 << 20), (0..20).fold(G, |x, _| x * x));
+    }
 }

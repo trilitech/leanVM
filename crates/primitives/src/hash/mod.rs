@@ -26,8 +26,7 @@ mod batch;
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
-#[cfg(target_arch = "wasm32")]
-mod wasm;
+mod x4;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -39,7 +38,7 @@ type Backend = Avx2;
 #[cfg(target_arch = "aarch64")]
 type Backend = Neon;
 #[cfg(target_arch = "wasm32")]
-type Backend = wasm::Wasm4;
+type Backend = x4::X4<x4::Simd4>;
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
     target_arch = "aarch64",
@@ -115,7 +114,7 @@ pub fn compress(h: &mut [u32; 8], m: &[u32; 16], t: u64, last: bool) {
     #[cfg(target_arch = "x86_64")]
     x86::compress(h, m, t, last);
     #[cfg(target_arch = "wasm32")]
-    wasm::compress(h, m, t, last);
+    x4::compress_simd(h, m, t, last);
     #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
     compress_portable(h, m, t, last);
 }
@@ -323,7 +322,6 @@ pub fn hash_many_dyn(data: &[u8], len: usize, out: &mut [u8]) {
 mod tests {
     use super::batch::Scalar8;
     use super::*;
-    #[cfg(target_arch = "x86_64")]
     use crate::test_util::Rng;
     use crate::test_util::test_vectors;
     #[cfg(target_arch = "aarch64")]
@@ -367,7 +365,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn compress_matches_portable() {
         // Counters around each 32-bit carry, both flags, random states and blocks.
         let mut rng = Rng::new(7);
@@ -381,6 +378,10 @@ mod tests {
                 compress(&mut got, &m, t, last);
                 compress_portable(&mut want, &m, t, last);
                 assert_eq!(got, want, "t={t} last={last}");
+                // The four-lane row kernel the wasm32 build runs on `simd128`.
+                let mut rows = h;
+                x4::compress::<x4::Scalar4>(&mut rows, &m, t, last);
+                assert_eq!(rows, want, "rows, t={t} last={last}");
             }
         }
     }
@@ -463,6 +464,8 @@ mod tests {
             }
         }
         check::<Scalar8>("scalar");
+        // The four-lane backend the wasm32 build runs on `simd128`.
+        check::<x4::X4<x4::Scalar4>>("x4");
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         check::<Avx2>("avx2");
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
