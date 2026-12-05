@@ -196,6 +196,14 @@ impl Hasher {
                 compress(&mut self.h, &block_words(&self.buf), self.counter, false);
                 self.buf_len = 0;
             }
+            // Whole blocks with more input after them compress straight from `data`, without
+            // the copy through `buf` (a byte copy costs the wasm PVM 48 ticks a byte).
+            while self.buf_len == 0 && data.len() > BLOCK_LEN {
+                let (block, rest) = data.split_first_chunk::<BLOCK_LEN>().expect("more than a block");
+                self.counter += BLOCK_LEN as u64;
+                compress(&mut self.h, &block_words(block), self.counter, false);
+                data = rest;
+            }
             let take = (BLOCK_LEN - self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
