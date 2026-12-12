@@ -154,9 +154,10 @@ pub(crate) struct GroupSlice {
 /// The challenge is drawn right after the ring switch's map challenges, one verifier message under their one grind
 /// (`BATCH_GRINDING_BITS`), so it takes no grind of its own.
 ///
-/// A zk-mode opening (`group` given) first takes one more claim, on its random group: a point of the group's slice,
-/// then the group's value there, in the clear, and a grind before the batching challenge. Its target is hidden: the
-/// opening reveals its running claim after the lane fold, which the record ties to the target.
+/// A zk-mode opening (`zk` given) runs on the padded code. The stack's hides its level-0 messages and carries its
+/// target, a node, through every level to a recorded terminal check. The key commitment's first takes one more claim,
+/// on its random group: a point of the group's slice, then the group's value there, in the clear, and a grind before
+/// the batching challenge.
 pub(crate) fn verify_stacked_opening<V: Value>(
     transcript: &mut Transcript,
     root: Digest,
@@ -164,10 +165,10 @@ pub(crate) fn verify_stacked_opening<V: Value>(
     lanes: usize,
     log_inv_rate: usize,
     claims: Vec<StackClaim<'_, V>>,
-    group: Option<GroupSlice>,
+    zk: Option<&zk::ZkStack>,
 ) -> Result<(), VerifierError> {
     let mut claims = claims;
-    if let Some(group) = group {
+    if let Some(group) = zk.and_then(zk::ZkStack::group_slice) {
         let point = transcript.samples(group.variables);
         let value = transcript.next_value::<V>()?;
         let point = multilinear::Placement {
@@ -186,31 +187,16 @@ pub(crate) fn verify_stacked_opening<V: Value>(
         dot(&scales, &weights)
     };
     let target = dot(&scales, &values);
-    let zk = group.is_some();
-    let revealed = verify_whir(
+    verify_whir(
         transcript,
         stack_log,
         lanes,
         log_inv_rate,
-        if zk {
-            E::ZERO
-        } else {
-            target.public().expect("a plain opening's target is public")
-        },
+        target,
         root,
         &evaluate_basis,
-        zk,
-    )?;
-    if let Some((slope, offset, claim)) = revealed
-        && transcript.checked()
-    {
-        V::require_eq(
-            target * slope + V::from(offset),
-            V::from(claim),
-            VerifierError::WhirTerminal,
-        )?;
-    }
-    Ok(())
+        zk.map(zk::ZkStack::opening),
+    )
 }
 
 /// A zk-mode commitment and its opening on their own, for the prover's tests: the root and the OOD sample of the zk
@@ -257,7 +243,7 @@ pub fn verify_zk_point_opening(
         stack.lanes(),
         log_inv_rate,
         stack_claims,
-        Some(stack.group_slice()),
+        Some(&stack),
     )?;
     transcript.finish().map(drop)
 }
@@ -453,12 +439,12 @@ pub(crate) fn walk_core<V: Value>(
         VerifierError::PcsInverseRate,
     )?;
     let mut layout = build_layout(bytecode, log_memory, &table_rows)?;
-    let mut group = None;
+    let mut zk_stack = None;
     if zk.is_some() {
         let stack = zk::zk_stack(layout.stack_log, layout.stack_lanes, log_inverse_rate as usize)
             .ok_or(VerifierError::CommittedSize)?;
         (layout.stack_log, layout.stack_lanes) = (stack.stack_log, stack.lanes());
-        group = Some(stack.group_slice());
+        zk_stack = Some(stack);
     }
     require(
         (MIN_STACKED_LOG..=MAX_STACKED_LOG).contains(&layout.stack_log),
@@ -564,7 +550,7 @@ pub(crate) fn walk_core<V: Value>(
         layout.stack_lanes,
         log_inverse_rate as usize,
         stack_claims,
-        group,
+        zk_stack.as_ref(),
     )?;
 
     // 8] The bus's bytecode claim, last: a pass over the bytecode.

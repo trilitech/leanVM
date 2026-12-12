@@ -196,14 +196,14 @@ impl verifier::zk::ZkRandomness for Kept {
 }
 
 /// The keys `doc/zk-mode.md` says the prover draws, read off the stream at their documented place: after the
-/// stack's group, paddings and salts, before the key commitment's own.
+/// stack's group, paddings and salts, before the key commitment's uniform lanes, paddings and salts.
 fn documented_keys(program: &Program, public_input: [F128; 2], proof: &[u8], words: &[u64]) -> (KeyShape, Keys) {
     let shape = dry_shape(program.bytecode(), &public_input_bytes(&public_input), proof).unwrap();
     let stack = shape.stack(RATE).unwrap();
     let npad = verifier::derive_zk_config(stack.stack_log, RATE).unwrap().padding;
     let lane = 1usize << (stack.stack_log - verifier::INITIAL_FOLDING_FACTOR);
     let salts = verifier::zk::SALT_WORDS * (lane << RATE);
-    let key_commitment_words = 4 * lane + stack.lanes() * npad + salts;
+    let key_commitment_words = stack.random_lanes().len() * lane + stack.lanes() * npad + salts;
     let key_words = 2 * (4 + shape.mask_len() + shape.hidden + shape.aux);
     let start = words.len() - key_commitment_words - key_words;
     let mut e = words[start..]

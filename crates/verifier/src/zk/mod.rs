@@ -10,7 +10,7 @@ pub mod record;
 pub mod spartan;
 
 use crate::hash::{Digest, STATE_LANES, keccak_f, keccak_hash};
-use crate::layout::MAX_STACKED_LOG;
+use crate::layout::{MAX_STACKED_LOG, MIN_STACKED_LOG};
 use crate::whir::{INITIAL_FOLDING_FACTOR, whir_zk_queries};
 
 /// The tag a zk-mode proof's Fiat-Shamir IV hashes before the program's, so that no challenge of one mode is one of
@@ -29,27 +29,65 @@ pub const RANDOM_GROUP: usize = 4;
 /// unopened leaf keeps 256 bits of min-entropy whatever the rest of the proof reveals.
 pub const SALT_WORDS: usize = 4;
 
-/// A zk-mode stack's level-0 lanes: the data, zero lanes up to `group`, the [`RANDOM_GROUP`] uniform lanes from
-/// `group`, then absent lanes.
+/// The key commitment's lanes (`doc/zk-mode.md`, "The key vector"): the random group at lanes `0..4`, the key vector
+/// at lanes [`KEY_DATA_LANES`], one more uniform lane at [`KEY_LAST_LANE`], the rest absent. Its opening is in the
+/// clear, so its uniform lanes must mask the lane-fold tables and the folded lane whole: lane 0 reaches the folded
+/// lane's top coefficient, and the last lane sets every fold bit the data lanes set.
+pub const KEY_DATA_LANES: std::ops::Range<usize> = 4..7;
+pub const KEY_LAST_LANE: usize = 7;
+
+/// A zk-mode stack's level-0 lanes. The stack's: the data, zero lanes up to `group`, the [`RANDOM_GROUP`] uniform
+/// lanes from `group`, then absent lanes. The key commitment's (`keys`): [`KEY_DATA_LANES`] and its own uniform lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZkStack {
     pub stack_log: usize,
-    /// The first lane of the random group, a multiple of [`RANDOM_GROUP`].
+    /// The first lane of the random group, a multiple of [`RANDOM_GROUP`]: 0 for the key commitment.
     pub group: usize,
+    /// The key commitment's layout.
+    pub keys: bool,
 }
 
 impl ZkStack {
-    /// The lanes the commitment encodes: the data, the zeros and the group.
+    /// The lanes the commitment encodes: the data, the zeros and the uniform lanes.
     pub fn lanes(&self) -> usize {
-        self.group + RANDOM_GROUP
+        if self.keys {
+            KEY_LAST_LANE + 1
+        } else {
+            self.group + RANDOM_GROUP
+        }
     }
 
-    /// The random group's slice: its four lanes, aligned.
-    pub(crate) fn group_slice(&self) -> crate::GroupSlice {
+    /// The lane the data starts at.
+    pub fn data_lane(&self) -> usize {
+        if self.keys { KEY_DATA_LANES.start } else { 0 }
+    }
+
+    /// The uniform lanes, in the order their words are drawn.
+    pub fn random_lanes(&self) -> Vec<usize> {
+        let group = self.group..self.group + RANDOM_GROUP;
+        if self.keys {
+            group.chain([KEY_LAST_LANE]).collect()
+        } else {
+            group.collect()
+        }
+    }
+
+    /// The key commitment's group claim: its four uniform lanes from 0, aligned (`doc/zk-mode.md`, "The group
+    /// claim"). The stack's opening has none.
+    pub(crate) fn group_slice(&self) -> Option<crate::GroupSlice> {
         let lane_vars = self.stack_log - INITIAL_FOLDING_FACTOR;
-        crate::GroupSlice {
+        self.keys.then_some(crate::GroupSlice {
             offset: (self.group << lane_vars) as u64,
             variables: lane_vars + 2,
+        })
+    }
+
+    /// How its opening runs: the stack's hides its level-0 messages, the key commitment's sends them in the clear.
+    pub(crate) fn opening(&self) -> crate::whir::ZkOpening {
+        if self.keys {
+            crate::whir::ZkOpening::Clear
+        } else {
+            crate::whir::ZkOpening::Hidden
         }
     }
 }
@@ -62,8 +100,26 @@ pub fn zk_stack(stack_log: usize, stack_lanes: usize, log_inv_rate: usize) -> Op
         // The data's lanes at this size: each doubling halves them, rounding up.
         let lanes = stack_lanes.div_ceil(1 << (log - stack_log));
         let group = lanes.next_multiple_of(RANDOM_GROUP);
-        (group + RANDOM_GROUP <= 1 << INITIAL_FOLDING_FACTOR && whir_zk_queries(log, log_inv_rate).is_some())
-            .then_some(ZkStack { stack_log: log, group })
+        (group + RANDOM_GROUP <= 1 << INITIAL_FOLDING_FACTOR && whir_zk_queries(log, log_inv_rate).is_some()).then_some(
+            ZkStack {
+                stack_log: log,
+                group,
+                keys: false,
+            },
+        )
+    })
+}
+
+/// The key commitment's stack for a key vector of `words` words: the least at least `MIN_STACKED_LOG` whose
+/// [`KEY_DATA_LANES`] hold them and that has a zk query table at `log_inv_rate`.
+pub fn zk_key_stack(words: usize, log_inv_rate: usize) -> Option<ZkStack> {
+    (MIN_STACKED_LOG..=MAX_STACKED_LOG).find_map(|log| {
+        let capacity = KEY_DATA_LANES.len() << (log - INITIAL_FOLDING_FACTOR);
+        (words <= capacity && whir_zk_queries(log, log_inv_rate).is_some()).then_some(ZkStack {
+            stack_log: log,
+            group: 0,
+            keys: true,
+        })
     })
 }
 
@@ -120,7 +176,6 @@ impl ZkRandomness for ZkStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::MIN_STACKED_LOG;
 
     /// Block `b` is the permutation of its own state, and the words come out in order across blocks.
     #[test]
@@ -149,21 +204,24 @@ mod tests {
             zk_stack(20, 13, 2),
             Some(ZkStack {
                 stack_log: 20,
-                group: 16
+                group: 16,
+                keys: false
             })
         );
         assert_eq!(
             zk_stack(20, 60, 2),
             Some(ZkStack {
                 stack_log: 20,
-                group: 60
+                group: 60,
+                keys: false
             })
         );
         assert_eq!(
             zk_stack(20, 61, 2),
             Some(ZkStack {
                 stack_log: 21,
-                group: 32
+                group: 32,
+                keys: false
             })
         );
         assert_eq!(
@@ -171,5 +229,24 @@ mod tests {
             Some(MIN_STACKED_LOG + 1)
         );
         assert_eq!(zk_stack(MAX_STACKED_LOG, 64, 1), None);
+    }
+
+    /// The key commitment's stack holds its words in its three data lanes, at the least size with a zk table.
+    #[test]
+    fn zk_key_stack_holds_the_keys_in_its_data_lanes() {
+        let lane = 1usize << (MIN_STACKED_LOG + 1 - INITIAL_FOLDING_FACTOR);
+        for (words, rate, log) in [
+            (1, 2, MIN_STACKED_LOG),
+            (3 * lane, 2, MIN_STACKED_LOG + 1),
+            (3 * lane + 1, 2, MIN_STACKED_LOG + 2),
+            (1, 1, MIN_STACKED_LOG + 1),
+        ] {
+            let stack = zk_key_stack(words, rate).unwrap();
+            assert_eq!(stack.stack_log, log, "{words} words at rate {rate}");
+            assert_eq!(
+                (stack.lanes(), stack.data_lane(), stack.random_lanes()),
+                (8, 4, vec![0, 1, 2, 3, 7])
+            );
+        }
     }
 }

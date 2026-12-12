@@ -5,6 +5,7 @@ use crate::hash::Digest;
 use crate::layout::{MAX_STACKED_LOG, MIN_STACKED_LOG};
 use crate::multilinear::{log2_strict, multilinear_eval};
 use crate::transcript::{Transcript, sumcheck};
+use crate::value::Value;
 use crate::{VerifierError, require};
 
 /// The smallest `log_inv_rate` a proof can use, its code rate being `2^-log_inv_rate`.
@@ -286,6 +287,17 @@ struct GluedClaim {
     weight_at: WeightAt,
 }
 
+/// How a zk-mode opening runs (`doc/zk-mode.md`, "The stack's opening in zk mode").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZkOpening {
+    /// Level 0's lanes are padded, and its lane-fold tables, high part and `padfold` are sent under keys: the stack's
+    /// opening, its target a node.
+    Hidden,
+    /// Level 0's lanes are padded and everything is sent in the clear: the key commitment's opening, its claims
+    /// public.
+    Clear,
+}
+
 /// Verify the base-field multilevel opening with a one-point terminal check.
 ///
 /// A level's rounds fold its lanes by the affine combiner `G + (alpha + beta X) F` of \[CWYZ26\],
@@ -297,60 +309,57 @@ struct GluedClaim {
 ///
 /// In zk mode (`zk`), level 0's lanes are padded (`doc/zk-mode.md`, "Commit"): right after level 0's fold rounds
 /// the prover sends the paddings folded as the lanes are, and each level-0 row also takes the padding's share off.
+/// The claim is a [`Value`]: in a hidden opening it is a node from the target on, through every level, and the
+/// terminal check is a row of the record.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_whir(
+pub fn verify_whir<V: Value>(
     transcript: &mut Transcript,
     log_n: usize,
     lanes: usize,
     log_inv_rate: usize,
-    target: E,
+    target: V,
     root: Digest,
     evaluate_basis: &dyn Fn(&[E]) -> E,
-    zk: bool,
-) -> Result<Option<(E, E, E)>, VerifierError> {
-    let config = if zk {
+    zk: Option<ZkOpening>,
+) -> Result<(), VerifierError> {
+    let config = if zk.is_some() {
         derive_zk_config(log_n, log_inv_rate)?
     } else {
         derive_config(log_n, log_inv_rate)?
     };
     let levels = config.folds.len();
+    // A zk-mode level 0 is never the final level: its folded lane would be sent whole.
+    require(zk.is_none() || levels > 1, VerifierError::WhirShape)?;
+    let hide = zk == Some(ZkOpening::Hidden);
 
     let mut claim = target;
-    // A zk-mode opening's target is hidden: level 0's running claim is `slope * target + claim`, and after its rounds
-    // the prover reveals it (`doc/zk-mode.md`, "The revealed claim").
-    let mut slope = E::ONE;
-    let mut revealed = None;
     let mut alphas: Vec<E> = Vec::new();
     let mut glued: Vec<GluedClaim> = Vec::new();
     let mut current_root = root;
 
     for (level, (&fold_count, &level_rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
+        // A hidden opening's level-0 messages are sent under keys (`doc/zk-mode.md`, "The stack's opening").
+        let hidden = hide && level == 0;
+        transcript.set_hiding(hidden);
         let mut rounds = Vec::with_capacity(fold_count);
         for _ in 0..fold_count {
-            let table = transcript.next_scalars(4)?;
+            let table: Vec<V> = transcript.next_values(4)?;
             let (u0, w, c0, c1) = (table[0], table[1], table[2], table[3]);
             transcript.grind_check(FOLD_GRINDING_BITS)?;
             let alpha = transcript.sample();
             let beta = transcript.sample();
-            claim = u0 + beta * c0 + alpha * (u0 + claim + alpha * w + beta * (c0 + c1));
-            if level == 0 {
-                slope *= alpha;
-            }
+            claim = u0 + c0 * beta + (u0 + claim + w * alpha + (c0 + c1) * beta) * alpha;
             alphas.push(alpha);
             rounds.push(FoldRound { alpha, beta });
         }
-        if zk && level == 0 {
-            let sent = transcript.next_scalar()?;
-            revealed = Some((slope, claim, sent));
-            claim = sent;
-        }
 
         // The folded padding: its `padding` coefficients, one more per fold round.
-        let padfold = if level == 0 && config.padding > 0 {
-            transcript.next_scalars(config.padding + fold_count)?
+        let padfold: Vec<V> = if level == 0 && config.padding > 0 {
+            transcript.next_values(config.padding + fold_count)?
         } else {
             Vec::new()
         };
+        transcript.set_hiding(false);
 
         let mu = log_n - alphas.len();
         let final_level = level == levels - 1;
@@ -360,7 +369,11 @@ pub fn verify_whir(
         // level a folded E one, two words per lane.
         // A level-0 leaf is its row behind the zero words of the lanes the commitment leaves out.
         // A zk-mode level-0 row is its salt, then the lanes (`doc/zk-mode.md`, "The salts").
-        let salt = if zk && level == 0 { crate::zk::SALT_WORDS } else { 0 };
+        let salt = if zk.is_some() && level == 0 {
+            crate::zk::SALT_WORDS
+        } else {
+            0
+        };
         let leaf_words = if level == 0 {
             salt + (1 << fold_count)
         } else {
@@ -398,8 +411,9 @@ pub fn verify_whir(
                 }
             }
             let (tail, claim) = sumcheck(transcript, claim, 3, &vec![None; mu])?;
-            if !transcript.checks_values() {
-                return Ok(revealed);
+            // A public claim is checked with the values; a node's check is a row, made in a dry walk too.
+            if !transcript.checked() || (claim.public().is_some() && !transcript.checks_values()) {
+                return Ok(());
             }
             // Each glued claim is rebound at the terminal point: the alphas its
             // level drew after it was made, then the tail.
@@ -410,12 +424,14 @@ pub fn verify_whir(
                 weight += glued_claim.scalar * (glued_claim.weight_at)(&point[glued_claim.fold_start..])?;
             }
             let terminal = weight * multilinear_eval(&folded[..1 << mu], &tail)?;
-            return require(terminal == claim, VerifierError::WhirTerminal).map(|()| revealed);
+            return V::require_eq(V::from(terminal), claim, VerifierError::WhirTerminal);
         }
 
         let halves = transcript.next_scalars(2)?;
         let next_root = Digest::from_halves(halves[0], halves[1]);
-        let high = transcript.next_scalars(fold_count)?;
+        transcript.set_hiding(hidden);
+        let high: Vec<V> = transcript.next_values(fold_count)?;
+        transcript.set_hiding(false);
         let (ood_weight, ood_value) = crate::read_ood(transcript, mu, OOD_GRINDING_BITS)?;
         // The queries and lambda, one message.
         transcript.grind_check(QUERY_GRINDING_BITS)?;
@@ -426,26 +442,44 @@ pub fn verify_whir(
         // Each row folds to the folded lane at its point; less the high part, `What_mu(x) sum_j p_(2^mu + j) X_j(x)`,
         // it is the low part's value there, which the column weight reads.
         // A padded level 0's rows also take off the padding's share, `M(x) padfold(x)`, `M` the padding multiplier.
+        // The high part and `padfold` enter the batch linearly: their coefficients are summed over the queries first.
         let what_shift = subspace.at(K(1 << (mu + level_rate)));
-        let mut batched = E::ZERO;
+        let mut public = E::ZERO;
+        let mut high_weights = vec![E::ZERO; high.len()];
+        let mut padfold_weights = vec![E::ZERO; padfold.len()];
         for ((&query, row), &query_weight) in queries.iter().zip(words).zip(&query_weights) {
             let x = K(query);
             let what = subspace.at(x);
-            let mut correction = novel_eval(&high, &what) * what[mu];
-            if !padfold.is_empty() {
-                correction += novel_eval(&padfold, &what) * zk_padding_factor(&what, &what_shift);
+            public += query_weight * fold_row(lanes_of(&row), x, &rounds);
+            let basis = novel_basis(&what, high.len().max(padfold.len()));
+            let at_high = query_weight * what[mu];
+            for (weight, &b) in high_weights.iter_mut().zip(&basis) {
+                *weight += at_high * b;
             }
-            batched += query_weight * (fold_row(lanes_of(&row), x, &rounds) + correction);
+            if !padfold.is_empty() {
+                let at_padfold = query_weight * zk_padding_factor(&what, &what_shift);
+                for (weight, &b) in padfold_weights.iter_mut().zip(&basis) {
+                    *weight += at_padfold * b;
+                }
+            }
+        }
+        let mut batched = V::from(public);
+        for (&value, &weight) in high
+            .iter()
+            .zip(&high_weights)
+            .chain(padfold.iter().zip(&padfold_weights))
+        {
+            batched += value * weight;
         }
         // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.
-        claim += lambda * ood_value;
+        claim += V::from(lambda * ood_value);
         glued.push(GluedClaim {
             scalar: lambda,
             fold_start: alphas.len(),
             weight_at: Box::new(move |x| Ok(ood_weight(x))),
         });
         let lambda2 = lambda * lambda;
-        claim += lambda2 * batched;
+        claim += batched * lambda2;
         glued.push(GluedClaim {
             scalar: lambda2,
             fold_start: alphas.len(),
