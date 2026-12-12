@@ -20,6 +20,7 @@ mod multilinear;
 mod ring_switch;
 mod transcript;
 mod whir;
+pub mod zk;
 
 pub use bytecode::{Bytecode, KECCAK_BYTECODE_FLAG_SLOT, keccak_flags_are_valid};
 pub use field::{E, K};
@@ -32,14 +33,14 @@ pub use transcript::{RATE_SCALARS, Read, SECURITY_BITS, grinding_bits};
 pub use whir::{
     BATCH_GRINDING_BITS, FOLD_GRINDING_BITS, INITIAL_FOLDING_FACTOR, MAX_LOG_INV_RATE, MIN_LOG_INV_RATE,
     OOD_GRINDING_BITS, QUERY_GRINDING_BITS, RESIDUAL_MAX_LOG, RS_DOMAIN_INITIAL_REDUCTION_FACTOR,
-    RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR, SUBSEQUENT_FOLDING_FACTOR, whir_queries,
+    RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR, SUBSEQUENT_FOLDING_FACTOR, ZK_PADDING_EXTRA, whir_queries, whir_zk_queries,
 };
 
 // What the provers and the aggregation's guest constants and witness read of the protocol.
 pub use bus::{N_TREES as N_BUS_TREES, bus_grinding_bits};
 pub use hash::Digest;
 pub use multilinear::stack_offsets;
-pub use whir::{Subspace, WhirConfig, derive_config, subspace_roots};
+pub use whir::{Subspace, WhirConfig, derive_config, derive_zk_config, subspace_roots};
 
 use bus::{ColumnClaim, N_TREES, table_sumcheck, verify_bus_balance};
 use field::powers;
