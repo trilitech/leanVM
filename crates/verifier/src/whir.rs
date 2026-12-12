@@ -51,6 +51,46 @@ pub struct WhirConfig {
     pub log_inv_rates: Vec<usize>,
     pub folds: Vec<usize>,
     pub queries: &'static [usize],
+    /// Coefficients each level-0 lane carries past its power of two: `queries[0] + ZK_PADDING_EXTRA` in zk mode
+    /// (`doc/zk-mode.md`, "The zk layout"), zero in a plain proof.
+    pub padding: usize,
+}
+
+/// A zk-mode level 0 pads each lane by its query count plus this many coefficients, so that every lane keeps two
+/// uniform padding coefficients past those its opened symbols fix (`doc/zk-mode.md`, "What stage 1 hides").
+pub const ZK_PADDING_EXTRA: usize = 2;
+
+/// The zk mode's query counts: level 0 analysed at the padded degree, at the least fixed point of the padding
+/// (`tests/whir_table`'s `whir_zk_query_table_matches_the_search` pins them), `None` where the padded code clears the
+/// target at no threshold.
+#[rustfmt::skip]
+const WHIR_QUERIES_ZK: [[Option<&[usize]>; MAX_STACKED_LOG - MIN_STACKED_LOG + 1]; MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1] = [
+    [None, Some(&[276,58,38]), Some(&[242,57,35]), Some(&[229,56,34]), Some(&[223,55,33,27]), Some(&[220,55,32,25]), Some(&[219,55,32,24]), Some(&[218,55,32,23]), Some(&[218,55,32,23,20]), Some(&[218,55,32,23,19]), Some(&[218,55,32,23,18]), Some(&[218,55,32,23,18]), Some(&[218,55,32,23,18,16]), Some(&[218,55,32,23,18,15]), Some(&[218,55,32,23,18,15])],
+    [Some(&[122,47,35]), Some(&[116,46,32]), Some(&[112,45,31]), Some(&[111,45,29]), Some(&[110,44,29,24]), Some(&[109,44,28,23]), Some(&[109,44,28,22]), Some(&[109,44,28,21]), Some(&[109,44,28,21,18]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17,15]), Some(&[109,44,28,21,17,15]), Some(&[109,44,28,21,17,15])],
+    [Some(&[77,39,30]), Some(&[75,38,28]), Some(&[74,37,27]), Some(&[73,37,26]), Some(&[73,37,25,22]), Some(&[73,37,25,20]), Some(&[73,37,25,20]), Some(&[73,37,25,19]), Some(&[73,37,25,19,17]), Some(&[73,37,25,19,16]), Some(&[73,37,25,19,16]), Some(&[73,37,25,19,16]), Some(&[73,37,25,19,16,15]), Some(&[73,37,25,19,16,14]), Some(&[73,37,25,19,16,15])],
+    [Some(&[57,33,27]), Some(&[56,32,25]), Some(&[55,32,24]), Some(&[55,32,23]), Some(&[55,32,23,20]), Some(&[55,32,23,19]), Some(&[55,32,23,18]), Some(&[55,32,23,18]), Some(&[55,32,23,18,16]), Some(&[55,32,23,18,15]), Some(&[55,32,23,18,15]), Some(&[55,32,23,18,15]), Some(&[55,32,23,18,15,14]), Some(&[55,32,23,18,16,14]), Some(&[55,32,23,18,16,14])],
+];
+
+/// The tabulated zk-mode query counts at stacked size `log_n` and rate, `None` outside the admitted shapes.
+#[doc(hidden)]
+pub fn whir_zk_queries(log_n: usize, log_inv_rate: usize) -> Option<&'static [usize]> {
+    WHIR_QUERIES_ZK
+        .get(log_inv_rate.checked_sub(MIN_LOG_INV_RATE)?)?
+        .get(log_n.checked_sub(MIN_STACKED_LOG)?)
+        .copied()
+        .flatten()
+}
+
+/// [`derive_config`] for a zk-mode commitment: the padded level 0's query counts and its padding.
+pub fn derive_zk_config(log_n: usize, log_inv_rate: usize) -> Result<WhirConfig, VerifierError> {
+    let queries = whir_zk_queries(log_n, log_inv_rate).ok_or(VerifierError::WhirShape)?;
+    let config = derive_config(log_n, log_inv_rate)?;
+    require(queries.len() == config.folds.len(), VerifierError::QueryCountLadder)?;
+    Ok(WhirConfig {
+        queries,
+        padding: queries[0] + ZK_PADDING_EXTRA,
+        ..config
+    })
 }
 
 /// The tabulated query counts at stacked size `log_n` and rate, `None` outside the admitted shapes.
@@ -84,6 +124,7 @@ pub fn derive_config(log_n: usize, log_inv_rate: usize) -> Result<WhirConfig, Ve
         log_inv_rates,
         folds,
         queries,
+        padding: 0,
     })
 }
 

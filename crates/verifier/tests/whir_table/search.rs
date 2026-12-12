@@ -81,6 +81,8 @@ pub(crate) struct WhirLevelConfig {
     pub(crate) rounds: Vec<AffineWitness>,
     /// Query count `omega`, the least that clears the query message.
     pub(crate) queries: usize,
+    /// Coefficients each lane carries past its `2^log_msg_cols`: a zk-mode level 0's padding, zero elsewhere.
+    pub(crate) padding: usize,
 }
 
 impl WhirLevelConfig {
@@ -89,7 +91,7 @@ impl WhirLevelConfig {
     }
 
     fn degree(&self) -> u128 {
-        degree(self.log_msg_cols, self.k)
+        degree(self.log_msg_cols, self.k) + self.padding as u128
     }
 
     /// Slack above the Johnson radius at the level's last round, `t_end / n - sqrt(d / n)`.
@@ -246,9 +248,13 @@ fn search_level(
     log_inv_rate: usize,
     k: usize,
     level0: bool,
+    padding: usize,
     g: Grinding,
 ) -> Option<(u128, Vec<AffineWitness>)> {
-    let (n, d) = (1u128 << (log_msg_cols + log_inv_rate), degree(log_msg_cols, k));
+    let (n, d) = (
+        1u128 << (log_msg_cols + log_inv_rate),
+        degree(log_msg_cols, k) + padding as u128,
+    );
     let feasible = |t_end: u128| {
         list_terms_hold(n, d, t_end - k as u128, log_msg_cols + k, level0, g)
             .then(|| fold_witnesses(n, d, k, t_end, g))?
@@ -266,14 +272,16 @@ fn search_level(
     Some((hi, feasible(hi)?))
 }
 
-/// The levels of a `2^log_n`-word stack at L0 rate `2^-log_inv_rate`: every error term clears its budget, with the
-/// fewest queries per level. `None` when some level has no threshold or query count that does.
-fn derive_with(log_n: usize, log_inv_rate: usize, g: Grinding) -> Option<Vec<WhirLevelConfig>> {
+/// The levels of a `2^log_n`-word stack at L0 rate `2^-log_inv_rate`, level 0's lanes `padding` coefficients past
+/// their power of two: every error term clears its budget, with the fewest queries per level. `None` when some level
+/// has no threshold or query count that does.
+fn derive_with(log_n: usize, log_inv_rate: usize, padding: usize, g: Grinding) -> Option<Vec<WhirLevelConfig>> {
     let mut levels = derive_ladder(log_n, log_inv_rate)
         .into_iter()
         .enumerate()
         .map(|(i, (log_inv_rate, log_msg_cols, k))| {
-            let (agreement, rounds) = search_level(log_msg_cols, log_inv_rate, k, i == 0, g)?;
+            let padding = if i == 0 { padding } else { 0 };
+            let (agreement, rounds) = search_level(log_msg_cols, log_inv_rate, k, i == 0, padding, g)?;
             Some(WhirLevelConfig {
                 log_inv_rate,
                 log_msg_cols,
@@ -281,6 +289,7 @@ fn derive_with(log_n: usize, log_inv_rate: usize, g: Grinding) -> Option<Vec<Whi
                 agreement,
                 rounds,
                 queries: 0,
+                padding,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -299,14 +308,31 @@ fn derive_with(log_n: usize, log_inv_rate: usize, g: Grinding) -> Option<Vec<Whi
 
 /// The production levels of a shape in the window.
 pub(crate) fn levels(log_n: usize, log_inv_rate: usize) -> Vec<WhirLevelConfig> {
-    derive_with(log_n, log_inv_rate, PRODUCTION_GRINDING)
+    derive_with(log_n, log_inv_rate, 0, PRODUCTION_GRINDING)
         .unwrap_or_else(|| panic!("rate {log_inv_rate}, log_n {log_n}: no config clears {SECURITY_BITS} bits"))
+}
+
+/// The zk-mode levels of a shape (`doc/zk-mode.md`, "Soundness"): level 0's lanes padded by `q_0 + 2` coefficients,
+/// `q_0` its own query count at that degree, the least fixed point from no padding up. `None` when the padded code
+/// clears the target at no threshold: the zk layout then takes a larger stack.
+pub(crate) fn zk_levels(log_n: usize, log_inv_rate: usize) -> Option<Vec<WhirLevelConfig>> {
+    let mut padding = 0;
+    loop {
+        let levels = derive_with(log_n, log_inv_rate, padding, PRODUCTION_GRINDING)?;
+        if levels[0].queries + verifier::ZK_PADDING_EXTRA == padding {
+            return Some(levels);
+        }
+        padding = levels[0].queries + verifier::ZK_PADDING_EXTRA;
+        if padding > 1 << (log_n - verifier::INITIAL_FOLDING_FACTOR) {
+            return None;
+        }
+    }
 }
 
 /// Every shape's query counts under some grinding, `None` where no config clears the target.
 fn queries_with(g: Grinding) -> Vec<Option<Vec<usize>>> {
     crate::shapes()
-        .map(|(rate, log_n)| derive_with(log_n, rate, g).map(|levels| levels.iter().map(|lv| lv.queries).collect()))
+        .map(|(rate, log_n)| derive_with(log_n, rate, 0, g).map(|levels| levels.iter().map(|lv| lv.queries).collect()))
         .collect()
 }
 
