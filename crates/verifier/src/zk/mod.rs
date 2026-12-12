@@ -25,6 +25,10 @@ pub fn zk_fiat_shamir_iv(iv: &[u8; 32]) -> [u8; 32] {
 /// Uniform lanes a zk-mode stack ends its committed lanes with.
 pub const RANDOM_GROUP: usize = 4;
 
+/// The words of a zk-mode level-0 leaf's salt, uniform and drawn by the prover (`doc/zk-mode.md`, "The salts"): an
+/// unopened leaf keeps 256 bits of min-entropy whatever the rest of the proof reveals.
+pub const SALT_WORDS: usize = 4;
+
 /// A zk-mode stack's level-0 lanes: the data, zero lanes up to `group`, the [`RANDOM_GROUP`] uniform lanes from
 /// `group`, then absent lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
