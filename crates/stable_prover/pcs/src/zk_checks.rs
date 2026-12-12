@@ -300,3 +300,43 @@ pub(crate) fn forced() -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    /// The `test-hooks` features (this crate's and the verifier's) reach only test builds: no normal or build
+    /// dependency of any workspace member turns them on, only `lean_vm_core`'s and this crate's dev-dependencies. A
+    /// `compile_error!` cannot guard them, since `cargo test --release` builds them in release mode; this checks the
+    /// workspace's normal feature graph instead.
+    #[test]
+    fn test_hooks_reach_no_normal_build() {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Cargo.toml");
+        let tree = |edges: &str| {
+            let out = std::process::Command::new(env!("CARGO"))
+                .args([
+                    "tree",
+                    "--offline",
+                    "--workspace",
+                    "--manifest-path",
+                    manifest,
+                    "-e",
+                    edges,
+                ])
+                .output()
+                .expect("cargo tree runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout)
+                .expect("utf-8")
+                .matches("\"test-hooks\"")
+                .count()
+        };
+        assert_eq!(
+            tree("normal,build,features"),
+            0,
+            "a normal build turns on a test-hooks feature"
+        );
+        assert!(
+            tree("normal,dev,features") > 0,
+            "the dev-dependencies do, so the search sees them"
+        );
+    }
+}

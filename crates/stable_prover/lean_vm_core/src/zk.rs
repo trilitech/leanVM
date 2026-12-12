@@ -143,14 +143,16 @@ pub(crate) fn prove_spartan(ps: &mut ProverState, sides: [Vec<F128>; 3], mask: &
 }
 
 /// Lemma S's check (`doc/zk-mode.md`, section 4.9): `alpha != 0`, so the round coefficients carry the mask, and the
-/// two dummy rows, the last of the `n_rows`, have nonzero weights `eq(r, row)` in the final evaluations.
+/// two dummy rows, the last of the `n_rows`, have nonzero and distinct weights `eq(r, row)` in the final
+/// evaluations, so that `c` is a nondegenerate bilinear form in the operands `a` and `b` leave free.
 pub(crate) fn spartan_challenges_ok(alpha: F128, r: &[F128], n_rows: usize) -> bool {
     let eq = |row: usize| {
         (r.iter().enumerate()).fold(F128::ONE, |acc, (k, &rk)| {
             acc * if (row >> k) & 1 == 1 { rk } else { F128::ONE + rk }
         })
     };
-    alpha != F128::ZERO && eq(n_rows - 2) != F128::ZERO && eq(n_rows - 1) != F128::ZERO
+    let (e1, e2) = (eq(n_rows - 2), eq(n_rows - 1));
+    alpha != F128::ZERO && e1 != F128::ZERO && e2 != F128::ZERO && e1 != e2
 }
 
 /// The key vector's entry weights as word weights: entry `e`'s value is `w_0 + y w_1`.
@@ -222,8 +224,8 @@ mod tests {
     use super::*;
     use verifier::zk::spartan;
 
-    /// Lemma S's check fails exactly where its lemma does: `alpha = 0`, or a dummy row's weight `eq(r, row)` zero (a
-    /// coordinate of `r` at 0 or 1 against that row's bit).
+    /// Lemma S's check fails exactly where its lemma does: `alpha = 0`, a dummy row's weight `eq(r, row)` zero (a
+    /// coordinate of `r` at 0 or 1 against that row's bit), or the two weights equal.
     #[test]
     fn the_spartan_check_fails_where_lemma_s_does() {
         let r: Vec<F128> = (0..5u64).map(|k| F128::from_limbs([3 + k, 11 * k + 1])).collect();
@@ -234,9 +236,14 @@ mod tests {
         let mut zero = r.clone();
         zero[1] = F128::ZERO;
         assert!(!spartan_challenges_ok(alpha, &zero, 20));
-        let mut one = r;
+        let mut one = r.clone();
         one[2] = F128::ONE;
         assert!(!spartan_challenges_ok(alpha, &one, 20));
+        // With three rows the dummies are rows 1 and 2, `eq(r, 1) = r_0 (1 + r_1) ...` and `eq(r, 2) = (1 + r_0) r_1
+        // ...`: equal when `r_1 = r_0`.
+        let mut tie = r;
+        tie[1] = tie[0];
+        assert!(!spartan_challenges_ok(alpha, &tie, 3));
     }
 
     /// The outer Spartan's proof verifies, and its claims hold against the sides and the mask.
