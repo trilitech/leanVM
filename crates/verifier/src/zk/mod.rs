@@ -1,9 +1,13 @@
 //! The zk mode's public parts (`doc/zk-mode.md`): its Fiat-Shamir IV, its stack, and the randomness stream its
 //! prover draws from.
 //!
-//! A zk-mode proof is the plain protocol over a hiding commitment: level 0's lanes padded past their power of two and
-//! a group of four uniform lanes after the data. It hides the commitment and the opening after the lane fold, not the
-//! reductions' messages: it is not zero knowledge.
+//! A zk-mode proof is the plain protocol over a hiding commitment (level 0's lanes padded past their power of two and
+//! a group of four uniform lanes after the data), with the reductions' scalars under one-time pads whose keys are
+//! committed, and an outer proof ([`outer`]) that the verifier's checks on the padded values hold.
+
+pub mod outer;
+pub mod record;
+pub mod spartan;
 
 use crate::hash::{Digest, STATE_LANES, keccak_f, keccak_hash};
 use crate::layout::MAX_STACKED_LOG;
@@ -34,6 +38,15 @@ impl ZkStack {
     /// The lanes the commitment encodes: the data, the zeros and the group.
     pub fn lanes(&self) -> usize {
         self.group + RANDOM_GROUP
+    }
+
+    /// The random group's slice: its four lanes, aligned.
+    pub(crate) fn group_slice(&self) -> crate::GroupSlice {
+        let lane_vars = self.stack_log - INITIAL_FOLDING_FACTOR;
+        crate::GroupSlice {
+            offset: (self.group << lane_vars) as u64,
+            variables: lane_vars + 2,
+        }
     }
 }
 

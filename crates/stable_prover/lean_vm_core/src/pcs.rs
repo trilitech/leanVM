@@ -10,7 +10,7 @@
 //! Every supported rate uses Johnson list decoding with OOD binding ([`verifier::SECURITY_BITS`]). Level 0 takes
 //! its OOD sample right after its root ([`::pcs::commit`]), each deeper commitment one inside the opening.
 
-pub use ::pcs::{StackClaim, commit, commit_zk, open};
+pub use ::pcs::{Committed, StackClaim, commit, commit_zk, open, open_dense};
 
 /// `log2` of the lanes a Merkle leaf holds, which is also WHIR's initial folding factor: the level-0 commitment is
 /// reused by the opening, so the two are one knob.

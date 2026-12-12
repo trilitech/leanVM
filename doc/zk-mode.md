@@ -1,6 +1,6 @@
 # Zero-knowledge mode: design note
 
-This note designs an opt-in zero-knowledge mode for leanVM, kept as a small patch series on top of upstream. It states what a plain proof reveals, compares the designs that would hide it, picks one, and specifies the part this series implements precisely enough to model it in `formal/`. The proofs this series makes in zk mode are not zero knowledge yet: "Status" below says what they hide and what they do not.
+This note designs an opt-in zero-knowledge mode for leanVM, kept as a small patch series on top of upstream. It states what a plain proof reveals, compares the designs that would hide it, picks one, and specifies the part this series implements precisely enough to model it in `formal/`. Stage 1 (section 3) makes the commitment and the opening hiding; stages 2 and 3 (section 4) put every other scalar under a one-time pad and prove the verifier's checks on the padded values in a masked outer proof. With all three, a zk-mode proof is meant to be honest-verifier zero knowledge in the random-permutation model, at the public shape (section 4.9); "Status" says what is and is not established.
 
 ## 1. What a plain proof reveals
 
@@ -94,7 +94,13 @@ iv_zk = Keccak-256(ZK_TAG || iv),   ZK_TAG = "leanvm-zk-v1"
 
 ### 3.2 The randomness
 
-The prover takes one source of randomness, the trait `verifier::zk::ZkRandomness`, a stream of uniform 64-bit words. Every value it draws is one word, a `K` element, and the prover draws them in the order of section 3.4, on one thread, before any parallel work. The provided source is `ZkStream`, a counter-mode Keccak stream, so that the Lean model draws the same words from the same seed:
+The prover takes one source of randomness, the trait `verifier::zk::ZkRandomness`, a stream of uniform 64-bit words. Every value it draws is one word, a `K` element, and the prover draws them on one thread, before any parallel work, in this order:
+
+1. the stack's random group and paddings (section 3.4, steps 1 and 2);
+2. the key vector (section 4.4): for each of the two dummy rows, `u` then `v` (`w = u v` is not drawn), then the outer mask's `1 + 2l` coefficients, then one key per hidden scalar, then one per auxiliary value; every entry is two words, the low limb first;
+3. the key commitment's random group and paddings (section 3.4, steps 1 and 2, on the key stack).
+
+No other value of the proof is random. The provided source is `ZkStream`, a counter-mode Keccak stream, so that the Lean model draws the same words from the same seed:
 
 ```text
 block b (b = 0, 1, ...):  state = [s_0, s_1, s_2, s_3, b, T, 0, ..., 0]   (25 lanes)
@@ -158,7 +164,7 @@ Given the claims' values (which stage 1 still sends in the clear), the commitmen
 - every unopened level-0 leaf keeps at least 256 bits of min-entropy, so the root is simulated in the random-permutation model;
 - the OOD answer is uniform, by the group.
 
-Stage 1 does not hide the six lane-fold messages: in (B') they travel under pads (stage 2).
+Stage 1 alone does not hide the six lane-fold messages. Stage 3 hides them with the group claim instead of pads (section 4.6); this changes stage 1's opening, see section 4.10.
 
 ### 3.8 Vectors
 
@@ -166,10 +172,107 @@ Stage 1 does not hide the six lane-fold messages: in (B') they travel under pads
 
 Any program: `leanvm-bench --prover stable --log-inv-rate <r> prove <source.py> [--replace NAME=VALUE] [--witness-file <file>] [--zk-seed <hex>] --out-dir <dir>` proves the statement of the source's `# public_input:` and `# witness` annotations (the test suite's, `crates/zkdsl_compiler/tests/suite/py_source.rs`), checks the proof, and writes `bytecode.bin`, `public_input.bin` and `proof.bin` as `formal/lean_vm/scripts/export-rust.sh` does.
 
-## 4. The remaining stages
+## 4. Stages 2 and 3: the pads and the outer proof
 
-- **Stage 2, pads.** `ProverState` and `Transcript` take the keys and a hidden section: from the bus to the lane fold's last challenge, every `E` scalar is sent padded. The opening then sends its running claim in the clear. Not useful alone: the verifier cannot check padded values without stage 3.
-- **Stage 3, the outer proof.** The key commitment (a second hiding stack, its row 0 the keys, the outer mask and two dummy products), the recording walk of the verifier, the Spartan with Libra's mask, the batching of the deferred public claims (bytecode and RAM image), and the 12 extra grinding bits before the bus.
+Stages 2 and 3 implement (B') items 1 and 3 on top of stage 1. The plain protocol's messages are unchanged in number and order; a zk-mode proof adds the key commitment after the stack's OOD answer, sends the hidden section's scalars padded, reveals the opening's running claim after level 0's lane fold, and ends with the auxiliary values, the outer proof and the key commitment's opening. Plain proofs are bit-identical: none of this runs outside zk mode.
+
+### 4.1 The transcript, in order
+
+1. Setup, the stack's commitment and its OOD sample, as in stage 1.
+2. The record's counts: three scalars, `hidden`, `aux` and `rows`, each a `K` element below `2^32` in the low word, the high word zero (section 4.3).
+3. The key commitment: a zk-mode commitment (stage 1, sections 3.3 and 3.4) of the key vector's words (section 4.4), its root and its OOD sample. Its random group and paddings are drawn after the key vector.
+4. The hidden section (section 4.2), whose bus fingerprint grinds `LIST_GRINDING_BITS = 12` bits more than a plain proof's.
+5. The stack's opening (section 4.6), with the group claim and the revealed claim.
+6. The bus's bytecode check, recorded (section 4.3).
+7. The auxiliary values, each under its key (section 4.3).
+8. The outer proof (section 4.5).
+9. The key commitment's opening (section 4.7).
+
+### 4.2 The hidden section and the pads
+
+The hidden section runs from the bus's first message to the Keccak reduction's last bit slice: the bus GKR's roots, rounds and layer values and its leaf claims' column values; the bytecode share; the table sumcheck's rounds and column values; the Keccak reduction's claims, rounds, layer values and slices. Every `E` scalar the prover sends there is sent as `x + k_i`, `k_i` the `i`-th hidden key, `i` counting from zero in transcript order. A scalar's two limbs are XORed with the key's (addition in `E`). Grinding nonces are not scalars and are never padded; the transcript absorbs the sent bytes, so every challenge is a function of the sent values, as in a plain proof.
+
+The ring switch sends nothing, so the opening starts outside the hidden section. Its lane-fold messages, its later levels and its queries are sent in the clear (section 4.6).
+
+### 4.3 The record
+
+The verifier's checks are generic over a trait `Value` (`crates/verifier/src/value.rs`). Over `E` they are the plain verifier's, unchanged. Over `Sym` (`crates/verifier/src/zk/record.rs`) they record instead of checking. A `Sym` is a public constant or a node of a linear graph over the key vector:
+
+- reading the `i`-th hidden scalar, sent as `s`, makes the node `s + key(hidden i)`;
+- a sum of two values, or a value times a public constant, makes a node `c + w_a a + w_b b` (or folds to a constant when both sides are);
+- a product of two non-constant values makes an auxiliary value `z_j`, the node `key(aux j) + t_j` with `t_j` sent in step 7, and the row `a * b = z_j`;
+- `require_nonzero(v)` of a non-constant `v` makes an auxiliary value `v^-1` and the row `v * v^-1 = 1`;
+- `require_eq(l, r)` with a non-constant side makes the row `(l + r) * 1 = 0`;
+- a check between two constants is checked on the spot, as in a plain proof.
+
+The plain verifier's other checks (grinding, Merkle paths, the opening's queries) are on public values and are checked as in a plain proof. The rows are numbered in the order they are made. The counts `hidden`, `aux` and `rows` depend on the public shape alone, not on the witness or the challenges (`zk_proofs_of_two_witnesses_have_one_shape`), and the verifier refuses a proof whose announced counts differ from its walk's (`VerifierError::ZkShape`). The prover finds them before it commits the keys by the same walk over its proof so far followed by zeros (`verifier::zk::outer::dry_shape`).
+
+### 4.4 The key vector
+
+The key vector is a list of `E` entries:
+
+```text
+[u_1, v_1, w_1, u_2, v_2, w_2]   the dummy rows, w = u v
+[g_c, g_00, g_01, ..., g_(l-1)0, g_(l-1)1]   the outer mask, 1 + 2l entries
+[k_0, ..., k_(hidden - 1)]   the hidden scalars' keys
+[k'_0, ..., k'_(aux - 1)]    the auxiliary values' keys
+```
+
+`l = max(1, ceil(log2(rows + 2)))`. Entry `e` is the words `2e` (low limb) and `2e + 1` (high limb) of a stack of `2^m` words, `m` the least at least `MIN_STACKED_LOG` that holds them, the rest zero; the stack is committed in zk mode (stage 1), its lanes and its random group as in section 3.3. A linear claim `sum_e c_e entry_e` on the key vector is the claim with word weights `(c_e, c_e y)` on words `(2e, 2e + 1)`, `E = K + K y`.
+
+### 4.5 The outer proof
+
+The system is the record's rows followed by the two dummy rows `(u_1, v_1, w_1)` and `(u_2, v_2, w_2)`, `n = rows + 2` rows on the cube `{0,1}^l`, row `x = sum_i x_i 2^i`, the rows past `n` zero. Write `A(x), B(x), C(x)` for row `x`'s sides, evaluated at the keys, and `A~, B~, C~` their multilinear extensions. Every row holds (`A B = C`), so `F = A~ B~ + C~` vanishes on the cube. The outer proof is a sumcheck of `sum_x eq(tau, x) F(x) = 0` with Libra's mask (`crates/verifier/src/zk/spartan.rs`):
+
+1. the verifier samples `tau` (`l` challenges);
+2. the prover sends `s_g = sum_x eq(tau, x) g(x)`, `g(X) = g_c + sum_j (g_j0 + g_j1 X_j) X_j` the mask of section 4.4; then `alpha` is sampled;
+3. `l` rounds of the eq-factored sumcheck of `F + alpha g` from the claim `alpha s_g`, variable 0 first: each round sends the coefficients 1 and 2 of its quadratic (the constant one is implied by the claim and `tau_i`), grinds `grinding_bits(3)` bits and samples `r_i`;
+4. the prover sends `a = A~(r)`, `b = B~(r)`, `c = C~(r)`, and `gamma` is sampled.
+
+The verifier derives `g(r) = (claim + a b + c) / alpha`. Two linear claims on the key vector remain:
+
+- the row claim: `sum_x eq(r, x) (A(x) + gamma B(x) + gamma^2 C(x)) = a + gamma b + gamma^2 c`. Each side of a row is a constant or a node, and each node is a constant plus a combination of keys, so the claim pulls back to `sum_e c_e entry_e = a + gamma b + gamma^2 c + constant` (`Recorder::pull_back`), the dummy rows' entries weighted by their `eq(r, x)`;
+- the mask claim: `[1, r_0, r_0^2, r_1, r_1^2, ...]` against the mask's entries is `g(r)`.
+
+### 4.6 The stack's opening in zk mode
+
+The opening's claims are those of a plain proof, whose values are now nodes, and the stack's OOD claim, whose value is public. A zk-mode opening (of either stack) adds two steps to stage 1's:
+
+- **The group claim**, before the batching: the verifier samples a point `p` of `kappa + 2` variables; the prover sends `mu`, the multilinear of the stack's aligned slice that holds the random group (offset `g(m) 2^kappa`, `kappa + 2` variables) at `p`, in the clear; then the prover grinds `BATCH_GRINDING_BITS` and the batching challenge follows. The group claim is batched last. Its weight puts a uniform coefficient on the random group, so the batched weight's restriction to the group is uniform and the lane-fold messages, sent in the clear, are masked by the group.
+- **The revealed claim**: right after level 0's lane-fold rounds, before `padfold`, the prover sends `c_1 = <w, P_low>`, the running claim. The verifier runs level 0's rounds from the claim `0`, so that its running claim is `slope * target + offset` with `slope` the product of the rounds' factors, and records the check `slope * target + offset = c_1` (`target` the batched claim, a node); the opening then continues from `c_1` in the clear.
+
+The prover's claim order is the verifier's: the ring switch's claim, the point claims, the OOD claim, then the group claim.
+
+### 4.7 The key commitment's opening
+
+The row claim, the mask claim and the key stack's OOD claim, in that order, are opened on the key stack as in section 4.6 (the group claim last); their values are public, so the revealed claim is checked on the spot. The prover's level 0 for it is a dense weight (`pcs::open_dense`).
+
+### 4.8 Soundness
+
+The record is the verifier's checks over the values the keys open: a proof whose keys satisfy every row is one whose unpadded values pass the plain verifier (`the_record_holds_at_the_documented_keys` checks both directions on a proof). The key commitment is bound before the bus's first challenge, so the hidden values are bound when they are sent; the auxiliary values are free witnesses of their rows and may be sent after any challenge. The outer sumcheck errs with probability at most `(2 l + 2) / |E|` (its `l` rounds, `tau` and `gamma`), and a zero `alpha` is its error event. The key commitment is a second list for every challenge between it and the openings, so the bus's fingerprint, the first of those challenges, grinds `LIST_GRINDING_BITS = 12` more bits (spec branch, `zk:soundness`).
+
+### 4.9 What a zk-mode proof hides
+
+The simulator, given the statement and the shape:
+
+- samples every hidden scalar and auxiliary value uniformly: each is its value plus a fresh key, and the keys reach the rest of the proof only through the key commitment's opening;
+- simulates the outer proof as Libra's: `s_g` and the rounds are masked by `g`, whose `1 + 2l` coefficients appear only in `s_g`, the round messages and the mask claim; `a, b, c` are masked by the dummy rows, which enter the row claim with nonzero weights `eq(r, x)` except with probability `2 / |E|`;
+- simulates both openings as stage 1's (section 3.7), the group claim's `mu` and the lane-fold messages being uniform by the random group, and the revealed claim `c_1` a function of `f^(1)` and the challenges.
+
+The two tests below check the shape of this argument on real proofs, not the argument itself: `zk_proofs_look_uniform_past_their_shape` (two witnesses of one public input, each from its own seed: no sent value repeats at its place, and the bits of the sent scalars and of the opened symbols are balanced, overall and bit by bit) and `zk_proofs_of_two_witnesses_have_one_shape`. A seed must be used for one proof only: two proofs from one seed share their keys, and the hidden values the two runs share then repeat.
+
+### 4.10 Changes to stage 1
+
+For the model of stage 1 (`leanVM-zk-formal`), what stages 2 and 3 change in what section 3 specifies:
+
+1. **The group claim** (section 4.6) is added to every zk-mode opening, the stack's included: a point of `kappa + 2` variables sampled before the batching, `mu` sent in the clear, a grind of `BATCH_GRINDING_BITS`, and the claim batched last. Stage 1's opening had no such step.
+2. **The revealed claim** `c_1` is sent after level 0's lane-fold rounds and before `padfold`, in every zk-mode opening.
+3. **The lane-fold messages** are masked by the group claim instead of by pads: section 3.7's last item and (B') item 2 had them padded.
+4. **After the stack's OOD answer**, the record's three counts and the key commitment (its root and OOD sample) come before the bus; the key commitment's random group and paddings are drawn after the key vector, so the draw order is section 3.2's.
+5. **The bus grind** is `LIST_GRINDING_BITS = 12` bits longer in zk mode.
+6. **The stack opening's batched target** is a node: its check against `c_1` is recorded, not made in the clear. The opening's batching and its levels past level 0 are otherwise stage 1's.
+
+The commitment (sections 3.3 and 3.4), `padfold` and the zk IV are unchanged.
 
 ## 5. Formalization map
 
@@ -183,14 +286,20 @@ What each step of the argument would reuse in `formal/`:
 | `padfold` and the folds | `Statement/Prover/Whir.lean` (`mulXA`, `foldLanesA`), `Statement/Verifier/Whir.lean` (`foldRow`) |
 | soundness of the padded level 0 | the WHIR soundness under `lean_vm/LeanVM/Protocol/Whir/Sound/` at the padded degree, and the OOD binding (`Protocol/EndToEnd/Front/OodBind.lean`) |
 | hiding of the opening | new: the linear-algebra lemma of `thm:pcs-zk` (the group's weights span `E` over `K`; padding maps onto `K^t`), and programming the permutation on high-entropy leaves (the random-permutation model of `Statement/Probability.lean`) |
-| stage 2, pads | new: one lemma, a padded value is uniform |
-| stage 3, the record | the Lean verifier (`Statement/Verifier/*`) interpreted over a symbolic arithmetic; the sumcheck lemmas for Spartan (`Protocol/TableSumcheck.lean`'s sumcheck soundness) |
+| the draw order (3.2) | `ZkStream` words split in order: stack group, stack paddings, key vector, key group, key paddings (`the_record_holds_at_the_documented_keys` reads the key vector at that place) |
+| the pads (4.2) | new: one lemma, a padded value is uniform and independent of the value |
+| the record (4.3) | the Lean verifier (`Statement/Verifier/*`) interpreted over a symbolic arithmetic: its checks over `E` hold at the opened values iff every recorded row holds at the keys (DHRR26, Lemma 4.3); the counts depend on the shape alone |
+| the outer proof (4.5) | the sumcheck lemmas (`Protocol/TableSumcheck.lean`'s sumcheck soundness) for soundness; Libra's mask lemma for hiding (new, the mask's `1 + 2l` coefficients against `l + 2` revealed functionals) |
+| the group claim (4.6) | new: the batched weight's restriction to the group is uniform given `lambda`, so the lane-fold messages and `mu` are uniform |
+| the revealed claim (4.6) | the fold round's affine map of the claim (`Statement/Verifier/Whir.lean`), iterated |
+| soundness with the key list (4.8) | the knowledge-soundness proof with the list factor squared before the openings, paid by the 12 grinding bits |
 
 ## 6. Status
 
-- Implemented: section 3 in the stable prover and `crates/verifier`, behind the zk entry points. The experimental prover, the guest, the Lean verifier and the aggregation are unchanged and accept no zk proof.
-- Not hidden by a zk-mode proof: the shape; the bus GKR's messages and values; the table sumcheck's rounds and column values; the Keccak reduction's messages, layer values and bit slices; the ring switch's messages; the opening's six lane-fold messages; and the claims' values these imply. A zk-mode proof of this series is therefore not zero knowledge.
-- The cost measurements of stage 1 are in the commit messages.
+- Implemented: sections 3 and 4 in the stable prover and `crates/verifier`, behind the zk entry points. The experimental prover, the guest, the Lean verifier and the aggregation are unchanged and accept no zk proof.
+- Tested (`crates/stable_prover/lean_vm_core/tests/verifiers/zk.rs`): zk proofs verify only in their mode; tampered proofs are refused; every sent scalar is bound; the proof is a function of the seed; two witnesses give one shape; the record holds at the keys read off the stream at their documented place and fails with one key changed; the uniformity statistics of section 4.9. The outer proof has a unit test of completeness and of a wrong row (`lean_vm_core::zk`), the recorder one of its rows and pull-back (`verifier::zk::record`). Plain proofs are bit-identical (`bench/tests/identical_proofs`).
+- Not established: the zero-knowledge argument of section 4.9 is a sketch following the spec branch and DHRR26, not a proof; the soundness accounting of section 4.8 reuses the spec branch's 12-bit list term without rederiving it for this layout. Neither is formalized.
+- Costs: the 12 extra bus grinding bits dominate the zk prover's extra time, and they grow with the stack: the bus grinds `bus_grinding_bits(mu) + 12` bits, 26 at `mu = 17` (a TzEL transfer, about 3 s of the zk prover's 3.4 s) and 33 at `mu = 24` (Fibonacci of 2,000,000 steps, minutes). A key commitment whose list factor is one (opened in the unique-decoding regime) would remove them; that is open. The measurements are in the commit messages.
 
 ## References
 

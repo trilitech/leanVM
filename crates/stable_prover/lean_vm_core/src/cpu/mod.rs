@@ -135,9 +135,9 @@ pub fn prove(
     prove_execution(program, exec, public_input, log_inv_rate, None)
 }
 
-/// [`prove`] in zk mode (`doc/zk-mode.md`): the zk-mode Fiat-Shamir IV and a hiding commitment, every random value
-/// drawn from `rng`. The proof hides the commitment and the opening after its lane fold, not the reductions' messages:
-/// it is not zero knowledge. [`verify_zk`] checks it.
+/// [`prove`] in zk mode (`doc/zk-mode.md`): the zk-mode Fiat-Shamir IV, a hiding commitment, every scalar from the bus
+/// to the Keccak reduction under a one-time pad, and the outer proof of the verifier's checks on the padded values,
+/// every random value drawn from `rng`. [`verify_zk`] checks it. A seed is for one proof only.
 #[tracing::instrument(name = "Prove", skip_all, fields(log_inv_rate, zk = true))]
 pub fn prove_zk(
     program: &Program,
@@ -160,7 +160,7 @@ fn prove_execution(
     exec: Execution,
     public_input: [F128; 2],
     log_inv_rate: usize,
-    zk: Option<&mut dyn ZkRandomness>,
+    mut zk: Option<&mut dyn ZkRandomness>,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
     // A value read before anything wrote it is the prover's to choose: the proof would be of a weaker statement than
     // the program's.
@@ -179,7 +179,7 @@ fn prove_execution(
             log_committed: layout.shape.mu,
         });
     }
-    let zk_stack = match zk {
+    let zk_stack = match &zk {
         Some(_) => Some(
             verifier::zk::zk_stack(layout.shape.mu, layout.shape.n_lanes, log_inv_rate).ok_or(
                 ProveError::WitnessOutOfRange {
@@ -211,16 +211,42 @@ fn prove_execution(
         verifier::Digest(public_input_bytes(&public_input)).words(),
     );
     announce_public(&mut ps, log_mem, w.layout.rows, log_inv_rate);
-    let committed = crate::stage!("Commit", || match (zk, zk_stack) {
+    let committed = crate::stage!("Commit", || match (zk.as_deref_mut(), zk_stack) {
         (Some(rng), Some(stack)) => pcs::commit_zk(&mut ps, &w.q, stack, log_inv_rate, rng),
         _ => pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate),
     });
+    // In zk mode, the key commitment after the stack's, then the hidden section (`doc/zk-mode.md`, stages 2 and 3).
+    let public_bytes = public_input_bytes(&public_input);
+    let keys = zk.map(|rng| {
+        crate::stage!("Commit keys", || {
+            let shape = verifier::zk::outer::dry_shape(program.bytecode(), &public_bytes, &ps.snapshot())
+                .expect("the dry walk of an announced shape");
+            let vector = crate::zk::KeyVector::draw(shape, rng);
+            ps.add_scalars(&[shape.hidden, shape.aux, shape.rows].map(|count| F128::from_limbs([count as u64, 0])));
+            let stack = shape.stack(log_inv_rate).expect("a key commitment within the window");
+            let committed = pcs::commit_zk(&mut ps, &vector.words(), stack, log_inv_rate, rng);
+            ps.set_keys(vector.pads());
+            ps.set_hiding(true);
+            (vector, committed)
+        })
+    });
+    let extra_bus_bits = if keys.is_some() {
+        verifier::zk::outer::LIST_GRINDING_BITS
+    } else {
+        0
+    };
 
     let (bus, table_claims) = {
         let l = &w.layout;
         let cols = w.columns();
         let bus = crate::stage!("Prove bus", || {
-            leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, program.stacked_bytecode(), &mut ps)
+            leaf::prove_balance(
+                [&l.push, &l.pull, &l.count],
+                &cols,
+                program.stacked_bytecode(),
+                &mut ps,
+                extra_bus_bits,
+            )
         });
         let table_claims = crate::stage!("Prove constraints", || {
             ps.grind(verifier::grinding_bits(n_xi_powers() as u128 - 1));
@@ -244,7 +270,18 @@ fn prove_execution(
             .prove(&mut ps, &w.q[offset..][..1 << n_vars], &output)
     });
     let ring = opening.into_pcs_claims(offset);
+    ps.set_hiding(false);
     crate::stage!("PCS open", || pcs::open(&mut ps, committed, w.q, &slots, &ring));
+    if let Some((vector, committed)) = keys {
+        assert_eq!(ps.keys_used(), vector.shape.hidden, "every hidden scalar takes its key");
+        crate::stage!("Outer proof", || crate::zk::prove_outer(
+            &mut ps,
+            program.bytecode(),
+            &public_bytes,
+            vector,
+            committed
+        ));
+    }
     Ok((ps.into_proof(), stats))
 }
 

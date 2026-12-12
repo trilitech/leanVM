@@ -1,0 +1,243 @@
+//! A zk-mode proof's prover side past the stage-1 commitment (`doc/zk-mode.md`, stages 2 and 3): the keys and their
+//! commitment, and after the stack's opening the auxiliary values, the outer Spartan and the key commitment's opening.
+
+use primitives::field::{F64, F128};
+use primitives::multilinear::eq_table;
+use primitives::transcript::ProverState;
+use verifier::zk::ZkRandomness;
+use verifier::zk::outer::{DUMMIES, KeyShape, mask_weights, prover_record, row_weights};
+use verifier::zk::record::Keys;
+use verifier::zk::spartan::{MaskClaim, RowClaim, log_rows, mask_weight};
+
+use crate::pcs;
+
+fn to_e(value: F128) -> verifier::E {
+    let [c0, c1] = value.to_limbs();
+    verifier::E::new(c0, c1)
+}
+
+fn to_f(value: verifier::E) -> F128 {
+    F128::from_limbs([value.c0, value.c1])
+}
+
+/// One uniform `E` element: two words, the low one first.
+fn draw(rng: &mut dyn ZkRandomness) -> verifier::E {
+    let c0 = rng.next_word();
+    verifier::E::new(c0, rng.next_word())
+}
+
+/// The key vector, drawn in its documented order (`doc/zk-mode.md`, "The randomness"): the dummy operands `u_1, v_1,
+/// u_2, v_2` (their products follow each pair), the outer mask's coefficients, the hidden scalars' keys, then the
+/// auxiliary values'.
+pub(crate) struct KeyVector {
+    pub(crate) shape: KeyShape,
+    pub(crate) keys: Keys,
+    pub(crate) mask: Vec<verifier::E>,
+}
+
+impl KeyVector {
+    pub(crate) fn draw(shape: KeyShape, rng: &mut dyn ZkRandomness) -> Self {
+        let mut dummies = Vec::with_capacity(DUMMIES);
+        for _ in 0..2 {
+            let (u, v) = (draw(rng), draw(rng));
+            dummies.extend([u, v, u * v]);
+        }
+        let mask = (0..shape.mask_len()).map(|_| draw(rng)).collect();
+        let hidden = (0..shape.hidden).map(|_| draw(rng)).collect();
+        let aux = (0..shape.aux).map(|_| draw(rng)).collect();
+        Self {
+            shape,
+            keys: Keys { dummies, hidden, aux },
+            mask,
+        }
+    }
+
+    /// The pads, in the order the scalars take them: the hidden scalars', then the auxiliary values'.
+    pub(crate) fn pads(&self) -> Vec<F128> {
+        self.keys
+            .hidden
+            .iter()
+            .chain(&self.keys.aux)
+            .map(|&k| to_f(k))
+            .collect()
+    }
+
+    /// The committed words: each entry's two words, low first, entries in order.
+    pub(crate) fn words(&self) -> Vec<F64> {
+        let entries = self
+            .keys
+            .dummies
+            .iter()
+            .chain(&self.mask)
+            .chain(&self.keys.hidden)
+            .chain(&self.keys.aux);
+        entries.flat_map(|e| [F64(e.c0), F64(e.c1)]).collect()
+    }
+}
+
+/// Bind a table's lowest variable to `r`.
+fn fold_low(table: &mut Vec<F128>, r: F128) {
+    let half = table.len() / 2;
+    for k in 0..half {
+        table[k] = table[2 * k] + r * (table[2 * k] + table[2 * k + 1]);
+    }
+    table.truncate(half);
+}
+
+/// The outer Spartan's prover (`verifier::zk::spartan`): the rows' sides `[A z, B z, C z]`, which satisfy
+/// `a b = c` row by row, and the mask. Returns the sumcheck's point and `gamma`.
+pub(crate) fn prove_spartan(ps: &mut ProverState, sides: [Vec<F128>; 3], mask: &[F128]) -> (Vec<F128>, F128) {
+    let n_rows = sides[0].len();
+    let l = log_rows(n_rows);
+    assert_eq!(mask.len(), 1 + 2 * l, "a mask of the system's size");
+    let [mut az, mut bz, mut cz] = sides.map(|mut side| {
+        side.resize(1 << l, F128::ZERO);
+        side
+    });
+    let (g_c, g) = (mask[0], mask[1..].as_chunks::<2>().0);
+    let tau = ps.sample_vec(l);
+    // sum_j tau_j (g_j0 + g_j1): the mask's share of the variables still free.
+    let mut suffix = tau
+        .iter()
+        .zip(g)
+        .fold(F128::ZERO, |acc, (&t, &[g0, g1])| acc + t * (g0 + g1));
+    ps.add_scalar(g_c + suffix);
+    let alpha = ps.sample();
+    // g_c + sum_{j<i} (g_j0 + g_j1 r_j) r_j: the mask's share of the variables bound.
+    let mut prefix = g_c;
+    let mut r = Vec::with_capacity(l);
+    for (i, &[g0, g1]) in g.iter().enumerate() {
+        suffix += tau[i] * (g0 + g1);
+        let eq = eq_table(&tau[i + 1..]);
+        let mut coeffs = [F128::ZERO; 3];
+        for (k, &e) in eq.iter().enumerate() {
+            let (a, b, c) = (
+                [az[2 * k], az[2 * k + 1]],
+                [bz[2 * k], bz[2 * k + 1]],
+                [cz[2 * k], cz[2 * k + 1]],
+            );
+            // The pair's line in the variable, A B + C at X: constant, linear and square coefficients.
+            let (da, db) = (a[0] + a[1], b[0] + b[1]);
+            coeffs[0] += e * (a[0] * b[0] + c[0]);
+            coeffs[1] += e * (a[0] * db + da * b[0] + c[0] + c[1]);
+            coeffs[2] += e * da * db;
+        }
+        coeffs[0] += alpha * (prefix + suffix);
+        coeffs[1] += alpha * g0;
+        coeffs[2] += alpha * g1;
+        ps.add_round_poly(&coeffs, true);
+        let ri = ps.sample();
+        prefix += (g0 + g1 * ri) * ri;
+        for table in [&mut az, &mut bz, &mut cz] {
+            fold_low(table, ri);
+        }
+        r.push(ri);
+    }
+    ps.add_scalars(&[az[0], bz[0], cz[0]]);
+    let gamma = ps.sample();
+    (r, gamma)
+}
+
+/// The key vector's entry weights as word weights: entry `e`'s value is `w_0 + y w_1`.
+fn word_weights(entries: &[verifier::E]) -> Vec<F128> {
+    let y = verifier::E::new(0, 1);
+    entries.iter().flat_map(|&w| [to_f(w), to_f(w * y)]).collect()
+}
+
+/// After the stack's opening: the record of the proof so far, the auxiliary values under their keys, the outer
+/// Spartan, and the key commitment's opening.
+pub(crate) fn prove_outer(
+    ps: &mut ProverState,
+    bytecode: &verifier::Bytecode,
+    public_input: &[u8; 32],
+    vector: KeyVector,
+    committed: pcs::Committed,
+) {
+    let KeyVector { shape, keys, mask } = vector;
+    let recorder =
+        prover_record(bytecode, public_input, &ps.snapshot(), keys.clone()).expect("the prover's own proof walks");
+    assert_eq!(
+        (recorder.hidden(), recorder.n_aux(), recorder.rows().len()),
+        (shape.hidden, shape.aux, shape.rows),
+        "the record has the shape the dry walk counted"
+    );
+    ps.set_hiding(true);
+    for value in recorder.aux_values() {
+        ps.add_scalar(to_f(value));
+    }
+    ps.set_hiding(false);
+    assert_eq!(ps.keys_used(), shape.hidden + shape.aux, "every key pads one scalar");
+
+    let mut sides: [Vec<F128>; 3] = std::array::from_fn(|_| Vec::with_capacity(shape.n_rows()));
+    for row in recorder.rows() {
+        for (side, &value) in sides.iter_mut().zip(row) {
+            side.push(to_f(recorder.evaluate(value)));
+        }
+    }
+    for dummy_row in keys.dummies.as_chunks::<3>().0 {
+        for (side, &value) in sides.iter_mut().zip(dummy_row) {
+            side.push(to_f(value));
+        }
+    }
+    let mask_f: Vec<F128> = mask.iter().map(|&m| to_f(m)).collect();
+    let (r, gamma) = prove_spartan(ps, sides, &mask_f);
+    let r: Vec<verifier::E> = r.into_iter().map(to_e).collect();
+    let rows = RowClaim {
+        point: r.clone(),
+        gamma: to_e(gamma),
+        value: verifier::E::ZERO,
+    };
+    let (row_entries, _) = row_weights(&recorder, shape, &rows);
+    let mask_entries = mask_weights(
+        shape,
+        &MaskClaim {
+            weight: mask_weight(&r),
+            value: verifier::E::ZERO,
+        },
+    );
+    pcs::open_dense(
+        ps,
+        committed,
+        &[word_weights(&row_entries), word_weights(&mask_entries)],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verifier::zk::spartan;
+
+    /// The outer Spartan's proof verifies, and its claims hold against the sides and the mask.
+    #[test]
+    fn spartan_claims_hold() {
+        let mut state = 0x5EED_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            F128::from_limbs([state, state.rotate_left(31)])
+        };
+        let n = 300;
+        let a: Vec<F128> = (0..n).map(|_| next()).collect();
+        let b: Vec<F128> = (0..n).map(|_| next()).collect();
+        let c: Vec<F128> = a.iter().zip(&b).map(|(&x, &y)| x * y).collect();
+        let mask: Vec<F128> = (0..1 + 2 * log_rows(n)).map(|_| next()).collect();
+        let (iv, public_input) = (verifier::Digest([1; 32]), verifier::Digest([2; 32]));
+        let mut ps = ProverState::new(iv.words(), public_input.words());
+        let (r, gamma) = prove_spartan(&mut ps, [a.clone(), b.clone(), c.clone()], &mask);
+        let proof = ps.into_proof();
+        let (rows, mask_claim) = spartan::verify_alone(&proof, iv, public_input, n).unwrap();
+        assert_eq!(rows.point, r.iter().map(|&x| to_e(x)).collect::<Vec<_>>());
+        assert_eq!(rows.gamma, to_e(gamma));
+        let eq = eq_table(&r);
+        let at_r = (0..n).fold(F128::ZERO, |acc, x| {
+            acc + eq[x] * (a[x] + gamma * (b[x] + gamma * c[x]))
+        });
+        assert_eq!(to_e(at_r), rows.value);
+        let masked = mask
+            .iter()
+            .zip(&mask_claim.weight)
+            .fold(F128::ZERO, |acc, (&m, &w)| acc + m * to_f(w));
+        assert_eq!(to_e(masked), mask_claim.value);
+    }
+}

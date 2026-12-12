@@ -5,36 +5,40 @@ use crate::field::E;
 use crate::layout::K_BITS;
 use crate::multilinear::poly_eval;
 use crate::transcript::Transcript;
+use crate::value::Value;
 use crate::whir::BATCH_GRINDING_BITS;
 
 /// Phi's challenges come in two rows of this many: `f_p` then `g_b`.
 const RING_MAP_WIDTH: usize = 8;
 
 /// `value^(2^(8 p))`.
-fn frobenius_8(value: E, p: usize) -> E {
+fn frobenius_8<V: Value>(value: V, p: usize) -> V {
     (0..RING_MAP_WIDTH * p).fold(value, |v, _| v.square())
 }
 
 /// The inner stage `Psi(v) = sum_b g_b v^(2^b)`; then `Phi(v) = sum_p f_p Psi(v)^(2^(8p))`.
-fn ring_psi(value: E, g: &[E]) -> E {
-    let mut psi = E::ZERO;
+fn ring_psi<V: Value>(value: V, g: &[E]) -> V {
+    let mut psi = V::from(E::ZERO);
     let mut power = value;
-    for &g_b in g {
-        psi += g_b * power;
-        power = power.square();
+    for (b, &g_b) in g.iter().enumerate() {
+        psi += power * g_b;
+        // The last power is not read: a recording walk makes no square it does not use.
+        if b + 1 < g.len() {
+            power = power.square();
+        }
     }
     psi
 }
 
 /// `T = sum_i x^i Phi(s_i) = sum_p f_p (sum_i z_p^i Psi(s_i))^(2^(8p))`, with `z_p = x^(2^(64 - 8p))` in K, so each
 /// slice takes `Psi` alone.
-fn ring_target(s: &[E], f: &[E], g: &[E]) -> E {
-    let images: Vec<E> = s.iter().map(|&value| ring_psi(value, g)).collect();
-    let mut target = E::ZERO;
+fn ring_target<V: Value>(s: &[V], f: &[E], g: &[E]) -> V {
+    let images: Vec<V> = s.iter().map(|&value| ring_psi(value, g)).collect();
+    let mut target = V::from(E::ZERO);
     let mut z = E::GEN;
     for p in (0..RING_MAP_WIDTH).rev() {
         z = frobenius_8(z, 1);
-        target += f[p] * frobenius_8(poly_eval(&images, z), p);
+        target += frobenius_8(poly_eval(&images, z), p) * f[p];
     }
     target
 }
@@ -73,11 +77,11 @@ fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> E {
 /// MLE-friendly weight `W(u) = Phi(eq(point, u))`. Returns the target and W as a closure.
 ///
 /// One grind covers the map's challenges and the stacked opening's batching challenge, drawn next.
-pub fn ring_switch(
+pub fn ring_switch<V: Value>(
     point: Vec<E>,
-    s: &[E],
+    s: &[V],
     transcript: &mut Transcript,
-) -> Result<(E, impl Fn(&[E]) -> E + use<>), VerifierError> {
+) -> Result<(V, impl Fn(&[E]) -> E + use<V>), VerifierError> {
     transcript.grind_check(BATCH_GRINDING_BITS)?;
     let challenges = transcript.samples(2 * RING_MAP_WIDTH);
     let (f, g) = challenges.split_at(RING_MAP_WIDTH);

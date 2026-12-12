@@ -251,6 +251,23 @@ pub(crate) trait FoldRounds {
     fn fold(&mut self, ch: &FoldChallenges);
 }
 
+/// Level 0's lanes and weight: once its rounds are done, the folded lane and the weight over its low coefficients.
+pub(crate) trait Level0: FoldRounds {
+    fn finish(self) -> (Vec<F128>, Vec<F128>);
+}
+
+impl Level0 for LaneRounds {
+    fn finish(self) -> (Vec<F128>, Vec<F128>) {
+        LaneRounds::finish(self)
+    }
+}
+
+impl Level0 for Dense {
+    fn finish(self) -> (Vec<F128>, Vec<F128>) {
+        (self.f, self.w)
+    }
+}
+
 /// Level `level`'s `k` fold rounds: each round's table, then `(alpha, beta)` after a grind. Returns the challenges.
 fn fold_rounds(ps: &mut ProverState, lanes: &mut impl FoldRounds, level: usize, k: usize) -> Vec<FoldChallenges> {
     let mut challenges = Vec::with_capacity(k);
@@ -360,12 +377,15 @@ fn sample_queries(ps: &mut ProverState, block_len: usize, count: usize) -> Vec<u
 
 /// Prove the weighted claim `<W, f>` on the stack `f` committed in `committed`, `level0` holding its lanes and the
 /// weight `W` as terms. The caller has bound the commitment and every claim the weight batches.
-pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: LaneRounds, committed: ProverData) {
+pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: impl Level0, committed: ProverData) {
     let levels = config.folds.len();
     let lane_challenges = fold_rounds(ps, &mut level0, 0, config.folds[0]);
     // `p`: the folded lane `P`, its `2^mu` low coefficients then the high ones; `w`: the weight over the low ones.
     let (mut p, mut w) = level0.finish();
     if !committed.pads.is_empty() {
+        // A zk-mode opening's target is hidden: its running claim after the lane fold is revealed, `<w, P_low>`
+        // (`doc/zk-mode.md`, "The revealed claim").
+        ps.add_scalar(dot_par(&p[..w.len()], &w));
         let _span = tracing::info_span!("Padding fold").entered();
         ps.add_scalars(&fold_pads(&committed.pads, config.padding, &lane_challenges));
     }

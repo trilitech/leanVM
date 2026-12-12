@@ -7,7 +7,9 @@ use crate::keccak::{
     INPUT_WORDS, IW_FILL_LO, KeccakShape, OUTPUT_WORDS, VALUE_AT, VALUE_BYTES, output_words, value_word, window_word,
 };
 use crate::multilinear::{Placement, log2_ceil, log2_strict, stack_offsets};
+use crate::value::Value;
 use crate::whir::INITIAL_FOLDING_FACTOR;
+use crate::zk::record::Sym;
 use crate::{VerifierError, require};
 use std::collections::BTreeMap;
 use std::ops::Add;
@@ -43,10 +45,16 @@ impl Form {
         self.terms.iter().map(|(monomial, &c)| (&monomial[..], c))
     }
 
-    pub fn evaluate(&self, column: &[E]) -> E {
+    pub fn evaluate<V: Value>(&self, column: &[V]) -> V {
         self.terms
             .iter()
-            .map(|(monomial, &c)| monomial.iter().fold(c, |acc, &index| acc * column[index]))
+            .map(|(monomial, &c)| {
+                let mut factors = monomial.iter().map(|&index| column[index]);
+                match factors.next() {
+                    None => V::from(c),
+                    Some(first) => factors.fold(first, |acc, x| acc * x) * c,
+                }
+            })
             .sum()
     }
 }
@@ -231,6 +239,8 @@ pub struct Table {
     pub padding: Vec<E>, // the row a padding row holds
     pub flushes: Flushes,
     pub constraints: fn(&[E]) -> Vec<E>,
+    /// The same constraints over a zk-mode walk's values.
+    pub recorded_constraints: fn(&[Sym]) -> Vec<Sym>,
 }
 
 impl Table {
@@ -346,9 +356,9 @@ fn flushes_jump() -> Flushes {
     flushes
 }
 
-fn jump_constraints(columns: &[E]) -> Vec<E> {
+fn jump_constraints<V: Value>(columns: &[V]) -> Vec<V> {
     let [condition, inverse, flag] = cols(JUMP_COLUMNS, ["v_cond", "w", "b"]).map(|index| columns[index]);
-    vec![flag + condition * inverse, condition * (flag + E::ONE)]
+    vec![flag + condition * inverse, condition * (flag + V::from(E::ONE))]
 }
 
 /// The lanes each of a state's thirteen cells holds, `(lo, hi)`, `None` marking a limb that holds no lane: the rate in
@@ -645,15 +655,16 @@ fn keccak_columns() -> Vec<String> {
 }
 
 pub fn tables() -> Vec<Table> {
-    let table = |opcode, columns: Vec<String>, flushes, constraints| Table {
+    let table = |opcode, columns: Vec<String>, flushes| Table {
         opcode,
         padding: vec![E::ZERO; columns.len()],
         columns,
         flushes,
-        constraints,
+        constraints: |_| vec![],
+        recorded_constraints: |_| vec![],
     };
     let named = |columns: &[&str]| columns.iter().map(|name| name.to_string()).collect();
-    let mut keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak(), |_| vec![]);
+    let mut keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak());
     // A padding row is zero, but for KECCAK's output words: a padding row permutes zeros.
     let mut output = [0; STATE_LANES];
     keccak_f(&mut output);
@@ -664,11 +675,15 @@ pub fn tables() -> Vec<Table> {
         *padding = E::new(word, 0);
     }
     vec![
-        table(OP_XOR, named(ARITH_COLUMNS), flushes_arith(OP_XOR, false), |_| vec![]),
-        table(OP_MUL, named(ARITH_COLUMNS), flushes_arith(OP_MUL, true), |_| vec![]),
-        table(OP_SET, named(SET_COLUMNS), flushes_set(), |_| vec![]),
-        table(OP_DEREF, named(DEREF_COLUMNS), flushes_deref(), |_| vec![]),
-        table(OP_JUMP, named(JUMP_COLUMNS), flushes_jump(), jump_constraints),
+        table(OP_XOR, named(ARITH_COLUMNS), flushes_arith(OP_XOR, false)),
+        table(OP_MUL, named(ARITH_COLUMNS), flushes_arith(OP_MUL, true)),
+        table(OP_SET, named(SET_COLUMNS), flushes_set()),
+        table(OP_DEREF, named(DEREF_COLUMNS), flushes_deref()),
+        Table {
+            constraints: jump_constraints::<E>,
+            recorded_constraints: jump_constraints::<Sym>,
+            ..table(OP_JUMP, named(JUMP_COLUMNS), flushes_jump())
+        },
         keccak,
     ]
 }

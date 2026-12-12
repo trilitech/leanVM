@@ -1,6 +1,7 @@
 //! Multilinear and stacking helpers.
 
 use crate::field::{E, Scaled};
+use crate::value::Value;
 use crate::{VerifierError, require};
 
 /// `eq(i, point)` for every index `i`, LSB-first, at one product per entry: `v * (1 + r) = v + v * r`.
@@ -76,13 +77,29 @@ pub fn eq_eval(left: &[E], right: &[E]) -> E {
     result
 }
 
-pub fn dot(left: &[E], right: &[E]) -> E {
+pub fn dot<V: Value>(left: &[E], right: &[V]) -> V {
     assert_eq!(left.len(), right.len());
-    let mut result = E::ZERO;
+    let mut result = V::from(E::ZERO);
     for (&x, &y) in left.iter().zip(right) {
-        result += x * y;
+        result += y * x;
     }
     result
+}
+
+/// [`multilinear_eval`] of values: the multilinear with the values `mle` on the cube, at `point`.
+pub fn mle_eval<V: Value>(mle: &[V], point: &[E]) -> Result<V, VerifierError> {
+    require(
+        point.len() < 64 && mle.len() == 1 << point.len(),
+        VerifierError::MultilinearSize,
+    )?;
+    let mut cur = mle.to_vec();
+    for &r in point {
+        for i in 0..cur.len() / 2 {
+            cur[i] = cur[2 * i] + (cur[2 * i] + cur[2 * i + 1]) * r;
+        }
+        cur.truncate(cur.len() / 2);
+    }
+    Ok(cur[0])
 }
 
 /// `pad_n(point)`, the multilinear extension of `[z >= n]`, `n <= 2^len(point)` (lemma lem:suffix).
@@ -106,8 +123,11 @@ pub fn index_mle(point: &[E]) -> E {
 }
 
 /// A polynomial at `point`, by Horner over its coefficients, constant first.
-pub fn poly_eval(coefficients: &[E], point: E) -> E {
-    coefficients.iter().rev().fold(E::ZERO, |acc, &c| acc * point + c)
+pub fn poly_eval<V: Value>(coefficients: &[V], point: E) -> V {
+    coefficients
+        .iter()
+        .rev()
+        .fold(V::from(E::ZERO), |acc, &c| acc * point + c)
 }
 
 /// Where something sits in the stacked cube: a claim's point fills the low `variables` coordinates, the bits of `index` fixing the rest.
