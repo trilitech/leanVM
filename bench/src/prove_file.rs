@@ -83,11 +83,13 @@ pub fn run(request: &Request) -> Result<(), String> {
     }
     .map_err(|e| format!("prove: {e:?}"))?;
     let seconds = start.elapsed().as_secs_f64();
+    let start = std::time::Instant::now();
     match request.zk_seed {
         Some(_) => verify_zk(&program, &public_input, &proof),
         None => verify(&program, &public_input, &proof),
     }
     .map_err(|e| format!("the proof does not verify: {e:?}"))?;
+    let verify_ms = start.elapsed().as_secs_f64() * 1e3;
     let out = &request.out_dir;
     std::fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     let bytecode: Vec<u8> = (program.stacked_bytecode().iter())
@@ -101,11 +103,12 @@ pub fn run(request: &Request) -> Result<(), String> {
         std::fs::write(out.join(name), bytes).map_err(|e| format!("write {name}: {e}"))?;
     }
     println!(
-        "{}: {} cycles, {} proof bytes, proved in {} s{}",
+        "{}: {} cycles, {} proof bytes, proved in {} s, verified in {} ms{}",
         request.source.display(),
         stats.cycles,
         proof.len(),
         pretty_f64(seconds),
+        pretty_f64(verify_ms),
         if request.zk_seed.is_some() { " (zk mode)" } else { "" }
     );
     Ok(())
