@@ -13,6 +13,7 @@ use verifier::layout::{
     BYTECODE_FINAL_COUNTERS, GLOBAL_COLUMN_BASES, MEMORY_0, MEMORY_1, MEMORY_FINAL_COUNTERS, NUM_GLOBAL_COLUMNS,
     TABLE_WIDTHS,
 };
+use verifier::zk::ZkRandomness;
 
 mod execute;
 mod hints;
@@ -131,15 +132,35 @@ pub fn prove(
     }
     let exec =
         crate::stage!("Execute program", || execute(program, witness, public_input)).map_err(ProveError::Execution)?;
-    prove_execution(program, exec, public_input, log_inv_rate)
+    prove_execution(program, exec, public_input, log_inv_rate, None)
 }
 
-/// [`prove`], from the program's run.
+/// [`prove`] in zk mode (`doc/zk-mode.md`): the zk-mode Fiat-Shamir IV and a hiding commitment, every random value
+/// drawn from `rng`. The proof hides the commitment and the opening after its lane fold, not the reductions' messages:
+/// it is not zero knowledge. [`verify_zk`] checks it.
+#[tracing::instrument(name = "Prove", skip_all, fields(log_inv_rate, zk = true))]
+pub fn prove_zk(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F128>>)],
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+    rng: &mut dyn ZkRandomness,
+) -> Result<(Vec<u8>, Stats), ProveError> {
+    if !(pcs::MIN_LOG_INV_RATE..=pcs::MAX_LOG_INV_RATE).contains(&log_inv_rate) {
+        return Err(ProveError::InvalidRate { log_inv_rate });
+    }
+    let exec =
+        crate::stage!("Execute program", || execute(program, witness, public_input)).map_err(ProveError::Execution)?;
+    prove_execution(program, exec, public_input, log_inv_rate, Some(rng))
+}
+
+/// [`prove`], from the program's run, in zk mode when given its randomness.
 fn prove_execution(
     program: &Program,
     exec: Execution,
     public_input: [F128; 2],
     log_inv_rate: usize,
+    zk: Option<&mut dyn ZkRandomness>,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
     // A value read before anything wrote it is the prover's to choose: the proof would be of a weaker statement than
     // the program's.
@@ -158,6 +179,16 @@ fn prove_execution(
             log_committed: layout.shape.mu,
         });
     }
+    let zk_stack = match zk {
+        Some(_) => Some(
+            verifier::zk::zk_stack(layout.shape.mu, layout.shape.n_lanes, log_inv_rate).ok_or(
+                ProveError::WitnessOutOfRange {
+                    log_committed: layout.shape.mu + 1,
+                },
+            )?,
+        ),
+        None => None,
+    };
     let stats = Stats {
         cycles: exec.cycles,
         table_heights: layout.rows,
@@ -169,12 +200,21 @@ fn prove_execution(
 
     // The statement, the program's IV and the public input, seeds the transcript; the sizes and the commitment come
     // before any challenge.
+    let iv = program.bytecode().fiat_shamir_iv();
+    let iv = if zk.is_some() {
+        verifier::zk::zk_fiat_shamir_iv(&iv)
+    } else {
+        iv
+    };
     let mut ps = ProverState::new(
-        verifier::Digest(program.bytecode().fiat_shamir_iv()).words(),
+        verifier::Digest(iv).words(),
         verifier::Digest(public_input_bytes(&public_input)).words(),
     );
     announce_public(&mut ps, log_mem, w.layout.rows, log_inv_rate);
-    let committed = crate::stage!("Commit", || pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate));
+    let committed = crate::stage!("Commit", || match (zk, zk_stack) {
+        (Some(rng), Some(stack)) => pcs::commit_zk(&mut ps, &w.q, stack, log_inv_rate, rng),
+        _ => pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate),
+    });
 
     let (bus, table_claims) = {
         let l = &w.layout;
@@ -267,6 +307,16 @@ pub fn verify(
     proof: &[u8],
 ) -> Result<verifier::Summary, verifier::VerifierError> {
     verifier::verify_execution(program.bytecode(), &public_input_bytes(public_input), proof)
+}
+
+/// [`verify`] for a zk-mode proof ([`prove_zk`]).
+#[tracing::instrument(name = "Verify", skip_all, fields(zk = true))]
+pub fn verify_zk(
+    program: &Program,
+    public_input: &[F128; 2],
+    proof: &[u8],
+) -> Result<verifier::Summary, verifier::VerifierError> {
+    verifier::verify_execution_zk(program.bytecode(), &public_input_bytes(public_input), proof)
 }
 
 /// Locate a claim on column `col` at `point`: it lives in the slot at `placements[col].offset`,
@@ -415,7 +465,7 @@ mod tests {
         primitives::hash::keccak_f(&mut out);
         exec.mem.cell_mut(60).word = F128::new(out[0], out[1]);
         exec.mem.cell_mut(61).word = F128::new(out[2], out[3]);
-        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE).unwrap();
+        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE, None).unwrap();
         verify(&program, &pi, &proof).expect_err("a capacity off its cells verifies");
     }
 
@@ -553,7 +603,7 @@ mod tests {
         for (k, c) in cells_of(&at4).into_iter().enumerate() {
             exec.mem.cell_mut(82 + k).word = c;
         }
-        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE).unwrap();
+        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE, None).unwrap();
         verify(&program, &pi, &proof).expect_err("a node off its slot verifies");
     }
 

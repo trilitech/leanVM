@@ -8,3 +8,4 @@
 extern crate stable_lean_vm_core as lean_vm_core;
 mod fixture;
 mod portable_verifier;
+mod zk;
