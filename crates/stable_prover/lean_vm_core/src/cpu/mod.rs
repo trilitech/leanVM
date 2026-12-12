@@ -51,6 +51,9 @@ pub enum ProveError {
     /// The committed witness is `2^log_committed` words, outside the
     /// `2^MIN_STACKED_LOG..=2^MAX_STACKED_LOG` every verifier accepts
     WitnessOutOfRange { log_committed: usize },
+    /// A zk-mode proof's public challenges failed a hiding check (`pcs::zk_checks`) at every one of `attempts`
+    /// attempts, each from fresh randomness. Each attempt fails with probability below `2^-49`.
+    ZkChallengesRejected { attempts: usize },
 }
 
 impl std::fmt::Display for ProveError {
@@ -70,6 +73,10 @@ impl std::fmt::Display for ProveError {
                 "the committed witness would be 2^{log_committed} words, outside the verifiable 2^{}..=2^{}",
                 pcs::MIN_STACKED_LOG,
                 pcs::MAX_STACKED_LOG
+            ),
+            Self::ZkChallengesRejected { attempts } => write!(
+                f,
+                "the zk-mode proof's challenges failed a hiding check at each of {attempts} attempts"
             ),
         }
     }
@@ -139,6 +146,10 @@ pub fn prove(
 /// to the Keccak reduction under a one-time pad, and the outer proof of the verifier's checks on the padded values,
 /// every random value drawn from `rng`. [`verify_zk`] checks it. A seed is for one proof only: the default source is
 /// [`os_zk_stream`], seeded by the operating system.
+///
+/// When the challenges fail a hiding check (`pcs::zk_checks`, `doc/zk-mode.md` section 4.9), the attempt is
+/// discarded and the proof made again from the next words of `rng`, at most [`::pcs::zk_checks::MAX_ZK_ATTEMPTS`]
+/// times; then [`ProveError::ZkChallengesRejected`].
 #[tracing::instrument(name = "Prove", skip_all, fields(log_inv_rate, zk = true))]
 pub fn prove_zk(
     program: &Program,
@@ -150,9 +161,19 @@ pub fn prove_zk(
     if !(pcs::MIN_LOG_INV_RATE..=pcs::MAX_LOG_INV_RATE).contains(&log_inv_rate) {
         return Err(ProveError::InvalidRate { log_inv_rate });
     }
-    let exec =
-        crate::stage!("Execute program", || execute(program, witness, public_input)).map_err(ProveError::Execution)?;
-    prove_execution(program, exec, public_input, log_inv_rate, Some(rng))
+    for _ in 0..::pcs::zk_checks::MAX_ZK_ATTEMPTS {
+        let exec = crate::stage!("Execute program", || execute(program, witness, public_input))
+            .map_err(ProveError::Execution)?;
+        match prove_execution(program, exec, public_input, log_inv_rate, Some(&mut *rng)) {
+            Err(ProveError::ZkChallengesRejected { .. }) => {
+                tracing::warn!("zk-mode challenges rejected, proving again")
+            }
+            result => return result,
+        }
+    }
+    Err(ProveError::ZkChallengesRejected {
+        attempts: ::pcs::zk_checks::MAX_ZK_ATTEMPTS,
+    })
 }
 
 /// A zk-mode prover's default randomness: the [`verifier::zk::ZkStream`] of a fresh seed from the operating system,
@@ -282,6 +303,9 @@ fn prove_execution(
             vector,
             committed
         ));
+    }
+    if ps.rejected() {
+        return Err(ProveError::ZkChallengesRejected { attempts: 1 });
     }
     Ok((ps.into_proof(), stats))
 }

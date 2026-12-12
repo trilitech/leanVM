@@ -100,7 +100,7 @@ The prover takes one source of randomness, the trait `verifier::zk::ZkRandomness
 2. the key vector (section 4.4): for each of the two dummy rows, `u` then `v` (`w = u v` is not drawn), then the outer mask's `1 + 2l` coefficients, then one key per hidden scalar, then one per auxiliary value; every entry is two words, the low limb first;
 3. the key commitment's uniform lanes (lanes 0 to 3, then lane 7, each lane's words in stack order), paddings and salts (section 3.4, steps 2 and 3, on the key stack, section 4.4).
 
-No other value of the proof is random. The provided source is `ZkStream`, a counter-mode Keccak stream, so that the Lean model draws the same words from the same seed:
+A proof whose challenges fail a hiding check (section 4.9) is discarded and the prover draws again from the stream's next words, in the same order. No other value of the proof is random. The provided source is `ZkStream`, a counter-mode Keccak stream, so that the Lean model draws the same words from the same seed:
 
 ```text
 block b (b = 0, 1, ...):  state = [s_0, s_1, s_2, s_3, b, T, 0, ..., 0]   (25 lanes)
@@ -364,11 +364,34 @@ Grinding nonces are a function of the transcript before them.
 | H4 | every hidden scalar and auxiliary value uniform: after H1 to H3 the keys appear nowhere else (Lemma P) | 0 |
 | H5 | `L` and `y_0` uniform (Lemma L), level 0's rows uniform (Lemma R: `padfold` is uniform after H4) | `epsilon_L + epsilon_ood` |
 
-H5 is the simulator's view. **Total**: `epsilon_ZK <= 2 Q N 2^-256 + 5 / |E| + epsilon_L + epsilon_ood + epsilon_K`. For `kappa <= 24` every term but `epsilon_K` is below `2^-100`; `epsilon_K` is about `2^-50`.
+H5 is the simulator's view. **Total, without the checks below**: `epsilon_ZK <= 2 Q N 2^-256 + 5 / |E| + epsilon_L + epsilon_ood + epsilon_K`. For `kappa <= 24` every term but `epsilon_K` is below `2^-100`; `epsilon_K` is about `2^-50`.
 
 **The target** is a statistical distance of at most `2^-100` per proof. The stack's opening meets it; the key commitment's does not, because its masking rests on `K`-rank conditions, and a condition on how an `E` challenge sits relative to `K` fails with probability near `2^-64` times a degree. A Schwartz-Zippel bound over `E` does not apply, since the conditions are `K`-linear and not `E`-polynomial; Lemma L's amplification (independent coordinates, each failing with probability `2^-64`) does not carry over to the tables, whose rounds share their challenges.
 
-**The proposed fix: the prover rejects bad challenges.** Every condition above is a predicate on public values (challenges, claim weights, opened points), cheap to evaluate: the two base-case ranks (9 over `K`), K3's rank 26 on the 91 kernel vectors of degree below 32 (tables over 38 coefficients of 8 lanes, then a `52 x 91` rank), Lemma L's (i) and (ii), `A != 0` and one `r_j` outside `K`, no opened point a root of `D`, and Lemma S's `alpha != 0`, `e_1 e_2 != 0`. The honest zk prover evaluates them as the challenges arrive and, if one fails, discards the attempt and proves again from fresh randomness. The verifier is unchanged and so is the proof. Soundness is unchanged, since any prover may restart. The simulator samples its challenges conditioned on the same predicate, and on it each lemma holds exactly, so `epsilon_ZK <= 2 Q N 2^-256 + 2 / |E|`, about `2^-127`. The cost is under a millisecond per proof, and a restart with probability below `2^-49`. The formal model needs the prover as a loop and the simulator as rejection sampling. Not implemented.
+**The prover rejects bad challenges** (`crates/stable_prover/pcs/src/zk_checks.rs`, `lean_vm_core::zk::spartan_challenges_ok`). Every condition above is a predicate on public values only (challenges, the opening's batched weight, layout), and each has one function, which the prover runs and the tests call:
+
+| predicate | lemma | function |
+| --- | --- | --- |
+| every round's root `alpha_k / beta_k` lies outside `K` (so `C` and `D` have no root in any domain, and `alpha_k != 0`) | L (i), K1, K3 | `zk_checks::fold_roots_outside_k` |
+| `Im(alpha_1) + Im(beta_1) X` is nonzero with no root in `V_kappa` | L (ii) | `zk_checks::low_part_onto` |
+| `A != 0` and `r_2` outside `K`, for a kernel vector `s` of degree below 4 on the group and its copy `What_2 s` | L, the OOD answer | `zk_checks::stack_ood_masked` |
+| the two base cases have rank 9 | K1, K2 | in `zk_checks::key_opening_ok` |
+| (tables, `mu`, `y_K`) have rank 26 on the uniform lanes' 91 kernel vectors of degree below 32, under the opening's own weight | K3 | in `zk_checks::key_opening_ok` |
+| `alpha != 0`, `eq(r, dummy_1) eq(r, dummy_2) != 0` | S | `spartan_challenges_ok` |
+
+The stack's opening runs `zk_checks::stack_opening_ok` and the key commitment's `zk_checks::key_opening_ok` once level 0's rounds are done; the outer proof runs Lemma S's after its sumcheck. A failure marks the transcript rejected (`ProverState::reject`); the attempt runs to its end and is discarded, and `cpu::prove_zk` proves again from the stream's next words, at most `MAX_ZK_ATTEMPTS = 8` times, then returns `ProveError::ZkChallengesRejected`. Each attempt fails with probability below `2^-49` (the sum of the bounds above), so eight failures have probability below `2^-392`. The checks cost a few milliseconds per proof (the key commitment's K3 rank; the stack's checks take a fraction of a millisecond), and the verifier does not run them. `a_rejected_attempt_is_proved_again_from_fresh_randomness` forces one failure (a test-only hook, `zk_checks::force_rejections`, behind the `test-hooks` feature) and checks that the second attempt gives a valid proof different from the first attempt's, and that eight failures give the error; `os_seeded_zk_proofs_verify_and_differ` checks that honest proofs pass at the first attempt; `the_hiding_checks_pass_at_random_challenges` and `the_spartan_check_fails_where_lemma_s_does` check the predicates.
+
+**Soundness is unaffected.** The verifier and the proof format are unchanged, and a restart is only something any prover, honest or not, may always do: proving again from other randomness until it likes the challenges. Section 4.8's terms bound a cheating prover however many attempts it makes, within the grinding and query budget they count, so the honest prover's at most eight attempts change nothing.
+
+**The simulator conditioned on the predicate.** Write `G` for the event that every predicate holds; it is a function of the public transcript. The honest prover's proof is distributed as a real proof conditioned on `G` (an attempt's randomness is fresh and independent of the discarded ones). The simulator samples its challenges, as in step 1, and the rest as in steps 2 to 6, and starts again if `G` fails, at most eight times as the prover does. On `G`, Lemmas L, K and S hold exactly, so hybrids H2 and H5 cost nothing and H3 costs only Lemma S's quadratic term. Conditioning both sides on the same public event keeps them equal up to the remaining terms:
+
+```text
+epsilon_ZK <= 2 Q N 2^-256     (Lemma M: both commitments' roots and paths, Q permutation queries, N leaves)
+            + 2 / |E|          (Lemma S: c, a quadratic in the two free dummy operands)
+           ~= 2^-127
+```
+
+with `epsilon_L`, `epsilon_ood` and `epsilon_K` gone, and the target of `2^-100` met.
 
 The tests that check the shape of this argument on real proofs: `zk_proofs_look_uniform_past_their_shape` (two witnesses of one public input, each from its own seed: no sent value repeats at its place, and the bits of the sent scalars and of the opened symbols are balanced, overall and bit by bit), `zk_proofs_of_two_witnesses_have_one_shape`, and `whir_hiding.rs` for Lemmas L, R and K's rank conditions.
 
@@ -410,6 +433,7 @@ For the formal model, what the fixes after the independent review of `3193114e28
 7. **The hiding argument** is section 3.7's Lemmas R and L for the stack and the rank condition (Lemma K) for the key commitment, with section 4.9's hybrids. The rank test `whir_hiding.rs` replaces the `LevelZero` model.
 8. **The default randomness** is `cpu::os_zk_stream` (an OS seed). The stream itself is unchanged.
 9. **The ring switch's target** is computed as `sum_k B_k^(2^k)` by Horner in squarings, `B_k = c_k^(2^-k) sum_i (x^(2^-k))^i s_i` (`ring_switch::ring_target`): the same value, so plain proofs are unchanged, but a recording walk makes 63 product rows there instead of 672 (seven squares per slice, then `sum_p 8p`). The record, the auxiliary values and the outer proof shrink accordingly (about 14 KB of a TzEL transfer's zk proof).
+10. **The prover rejects bad challenges** (section 4.9): the honest prover is a loop of at most `MAX_ZK_ATTEMPTS = 8` attempts, each drawing fresh words from the stream in section 3.2's order, kept at the first whose public transcript satisfies the predicate `G` (`zk_checks::stack_opening_ok`, `zk_checks::key_opening_ok`, `spartan_challenges_ok`), and an error after eight. The simulator is rejection sampling on the same `G`. The verifier and the wire format are unchanged. The model's honest-prover distribution is the conditional one, and its zero-knowledge statement is about it; the soundness statement is untouched.
 
 ## 5. Formalization map
 
@@ -436,7 +460,7 @@ What each step of the argument would reuse in `formal/`:
 
 - Implemented: sections 3 and 4 in the stable prover and `crates/verifier`, behind the zk entry points. The experimental prover, the guest, the Lean verifier and the aggregation are unchanged and accept no zk proof.
 - Tested (`crates/stable_prover/lean_vm_core/tests/verifiers/zk.rs`): zk proofs verify only in their mode; tampered proofs are refused; every sent scalar is bound; the proof is a function of the seed; two witnesses give one shape; the record holds at the keys read off the stream at their documented place and fails with one key changed; the uniformity statistics of section 4.9; an OS-seeded proof verifies. The PCS tests (`crates/stable_prover/pcs`): the forge of section 4.12 item 1 is refused, on both layouts and three directions; the rank test of section 3.7. The outer proof has a unit test of completeness and of a wrong row (`lean_vm_core::zk`), the recorder one of its rows and pull-back (`verifier::zk::record`). Plain proofs are bit-identical (`bench/tests/identical_proofs`).
-- Not established: the key commitment's Lemma K3 holds at random challenges and claim weights at `kappa = 10`, 12 and 14, with a failure probability `epsilon_K3` near `2^-50` by Schwartz-Zippel, assuming its polynomial is nonzero at the real claim weights; the total distance is near `2^-50`, short of the `2^-100` target, until the prover rejects bad challenges (section 4.9); section 4.9's simulator is written at the level of lemmas and hybrids, not proved in full or formalized; the soundness accounting of section 4.8 is written out but not formalized.
+- Not established: the hiding checks make Lemmas L, K and S exact on the accepted transcripts (section 4.9), but that the predicates imply the lemmas is argued in section 3.7, not formalized, and Lemma K3's upper bound of 26 is argued for the opening's weight structure (the claims' weights on the key lanes only); section 4.9's simulator is written at the level of lemmas and hybrids, not proved in full or formalized; the soundness accounting of section 4.8 is written out but not formalized.
 - Costs: with the 12 bits removed (section 4.11), the zk prover's extra time is the second commitment, the record and the outer proof. After section 4.12 (mean of five runs, 16 cores, loaded machine), against `3193114e28`:
 
   | workload | plain | zk at `3193114e28` | zk now |

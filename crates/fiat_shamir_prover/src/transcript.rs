@@ -18,6 +18,9 @@ pub struct ProverState<F, S> {
     keys: Vec<[u64; 2]>,
     next: usize,
     hiding: bool,
+    /// Set by a zk-mode prover whose public challenges failed a hiding check (`doc/zk-mode.md`, section 4.9): the
+    /// proof is to be discarded and proved again from fresh randomness.
+    rejected: bool,
     search: PhantomData<S>,
 }
 
@@ -40,6 +43,7 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
             keys: Vec::new(),
             next: 0,
             hiding: false,
+            rejected: false,
             search: PhantomData,
         }
     }
@@ -52,6 +56,16 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
     /// Start or stop sending scalars under the pads.
     pub fn set_hiding(&mut self, hiding: bool) {
         self.hiding = hiding;
+    }
+
+    /// Mark this proof as one to discard: a zk-mode hiding check failed on its challenges.
+    pub fn reject(&mut self) {
+        self.rejected = true;
+    }
+
+    /// Whether [`Self::reject`] was called.
+    pub fn rejected(&self) -> bool {
+        self.rejected
     }
 
     /// How many pads the hidden scalars have taken.

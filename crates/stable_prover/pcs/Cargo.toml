@@ -7,6 +7,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Test-only hooks for the provers' tests (`zk_checks::force_rejections`); never enable in production.
+test-hooks = []
+
 [dependencies]
 parallel = { package = "stable_parallel", path = "../parallel" }
 primitives = { package = "stable_primitives", path = "../primitives" }

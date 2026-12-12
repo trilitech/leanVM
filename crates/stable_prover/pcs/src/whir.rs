@@ -399,22 +399,35 @@ fn sample_queries(ps: &mut ProverState, block_len: usize, count: usize) -> Vec<u
     out
 }
 
+/// A zk-mode opening's hiding check on level 0's challenges (`crate::zk_checks`).
+pub(crate) type HidingCheck<'a> = dyn Fn(&[FoldChallenges]) -> bool + 'a;
+
 /// Prove the weighted claim `<W, f>` on the stack `f` committed in `committed`, `level0` holding its lanes and the
 /// weight `W` as terms. The caller has bound the commitment and every claim the weight batches.
 ///
 /// A zk-mode opening (`committed` padded) sends `padfold` after level 0's rounds; with `hide`, the stack's, level 0's
 /// tables, `padfold` and high part go under the transcript's keys (`doc/zk-mode.md`, "The stack's opening in zk
 /// mode").
+///
+/// `check`, a zk-mode opening's hiding check (`crate::zk_checks`), runs on level 0's challenges once its rounds are
+/// done; if it fails the transcript is marked rejected and the caller proves again.
 pub(crate) fn open(
     ps: &mut ProverState,
     config: &WhirConfig,
     mut level0: impl Level0,
     committed: ProverData,
     hide: bool,
+    check: Option<&HidingCheck<'_>>,
 ) {
     let levels = config.folds.len();
     ps.set_hiding(hide);
     let lane_challenges = fold_rounds(ps, &mut level0, 0, config.folds[0]);
+    if let Some(check) = check
+        && !check(&lane_challenges)
+    {
+        crate::zk_checks::note_rejection();
+        ps.reject();
+    }
     // `p`: the folded lane `P`, its `2^mu` low coefficients then the high ones; `w`: the weight over the low ones.
     let (mut p, mut w) = level0.finish();
     if !committed.pads.is_empty() {

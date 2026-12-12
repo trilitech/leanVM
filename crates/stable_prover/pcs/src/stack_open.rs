@@ -23,6 +23,7 @@ use primitives::transcript::ProverState;
 use crate::ring_switch::{self, RingWeight};
 use crate::whir::{self, ProverData};
 use crate::whir_lanes::LaneRounds;
+use crate::zk_checks;
 use verifier::zk::{RANDOM_GROUP, ZkRandomness, ZkStack};
 use verifier::{BATCH_GRINDING_BITS, INITIAL_FOLDING_FACTOR, MAX_STACKED_CLAIMS, OOD_GRINDING_BITS};
 
@@ -183,7 +184,7 @@ pub fn open_dense(ps: &mut ProverState, committed: Committed, weights: &[Vec<F12
             *d += lambda * w;
         }
     }
-    for (claim, &lambda) in [ood, group].iter().zip(&lambdas[weights.len()..]) {
+    for (claim, &lambda) in [&ood, &group].into_iter().zip(&lambdas[weights.len()..]) {
         let eq = primitives::multilinear::eq_table(&claim.low_point);
         for (d, &e) in dense[claim.offset..][..eq.len()].iter_mut().zip(&eq) {
             *d += lambda * e;
@@ -202,7 +203,13 @@ pub fn open_dense(ps: &mut ProverState, committed: Committed, weights: &[Vec<F12
         w: transpose(&|i| dense[i]),
         stride,
     };
-    whir::open(ps, &config, level0, prover_data, false);
+    let low_weight = level0.w[..zk_checks::KEY_CHECK_WEIGHT_COEFFICIENTS * stride].to_vec();
+    let kappa = log_n - INITIAL_FOLDING_FACTOR;
+    assert_eq!(group.offset, 0, "the key commitment's group is lanes 0 to 3");
+    let check = |challenges: &[whir::FoldChallenges]| {
+        zk_checks::key_opening_ok(challenges, kappa, &low_weight, &ood.low_point, &group.low_point)
+    };
+    whir::open(ps, &config, level0, prover_data, false, Some(&check));
 }
 
 /// Open the committed stack at every point claim, then the OOD sample's, and every ring-switched claim, in one WHIR
@@ -231,6 +238,7 @@ pub fn open(
     }
     .unwrap_or_else(|e| panic!("whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
     let stack = zk_message.unwrap_or(stack);
+    let z0 = ood.low_point.clone();
     let point_claims = [point_claims, &[ood]].concat();
     let qkeccak = 1usize << ring.qkeccak_vars();
     assert!(ring.offset.is_multiple_of(qkeccak), "q_keccak is aligned");
@@ -265,7 +273,20 @@ pub fn open(
     let lane_vars = log_n - INITIAL_FOLDING_FACTOR;
     let (terms, a) = tracing::info_span!("Basis")
         .in_scope(|| basis::initial_basis(log_n, lane_vars, &point_claims, point_lambdas, ring.offset, &rings));
-    whir::open(ps, &config, LaneRounds::new(stack, terms, a), prover_data, zk.is_some());
+    let check = zk.map(|zk| {
+        move |challenges: &[whir::FoldChallenges]| {
+            !zk_checks::forced() && zk_checks::stack_opening_ok(challenges, lane_vars, zk.group, &z0)
+        }
+    });
+    let check = check.as_ref().map(|c| c as &whir::HidingCheck<'_>);
+    whir::open(
+        ps,
+        &config,
+        LaneRounds::new(stack, terms, a),
+        prover_data,
+        zk.is_some(),
+        check,
+    );
 }
 
 #[cfg(test)]

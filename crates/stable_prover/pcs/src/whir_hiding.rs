@@ -10,6 +10,7 @@
 
 use super::tests::{novel_x, rank};
 use super::*;
+use crate::zk_checks::{folded_columns, level0, nullspace};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use verifier::Subspace;
 
@@ -379,56 +380,6 @@ fn the_stack_opening_as_first_built_leaks() {
     }
 }
 
-/// A stack vector's level 0, in the fold's lane-interleaved layout: the six rounds' tables, then the folded lane.
-fn level0(f: Vec<F128>, w: &[F128], challenges: &[FoldChallenges]) -> (Vec<F128>, Vec<F128>) {
-    let mut dense = Dense {
-        f,
-        w: w.to_vec(),
-        stride: LANES,
-    };
-    let mut tables = Vec::new();
-    for ch in challenges {
-        tables.extend(dense.table());
-        dense.fold(ch);
-    }
-    (tables, dense.f)
-}
-
-/// A basis of the combinations of `columns` that vanish.
-fn nullspace(columns: &[Vec<F64>]) -> Vec<Vec<F64>> {
-    let n = columns.len();
-    let width = columns.first().map_or(0, Vec::len);
-    let mut rows: Vec<(Vec<F64>, Vec<F64>)> = (columns.iter().enumerate())
-        .map(|(j, c)| {
-            let mut e = vec![F64::ZERO; n];
-            e[j] = F64::ONE;
-            (c.clone(), e)
-        })
-        .collect();
-    let mut rank = 0;
-    for col in 0..width {
-        let Some(pivot) = (rank..n).find(|&r| rows[r].0[col] != F64::ZERO) else {
-            continue;
-        };
-        rows.swap(rank, pivot);
-        let inv = rows[rank].0[col].inv();
-        let (pv, pe) = rows[rank].clone();
-        for (r, (v, e)) in rows.iter_mut().enumerate() {
-            if r != rank && v[col] != F64::ZERO {
-                let factor = v[col] * inv;
-                for (o, &x) in v.iter_mut().zip(&pv) {
-                    *o += factor * x;
-                }
-                for (o, &x) in e.iter_mut().zip(&pe) {
-                    *o += factor * x;
-                }
-            }
-        }
-        rank += 1;
-    }
-    rows.split_off(rank).into_iter().map(|(_, e)| e).collect()
-}
-
 /// The key opening at a real size, on the kernel of its folded lane: what the tables, `mu` and the OOD answer show
 /// of the lanes' words of coefficient below `t` that the folded lane does not. Returns the rank of the uniform
 /// lanes' map onto the folded lane (at coefficients below `t`), the `K`-rank of (tables, `mu`, OOD) on the uniform
@@ -518,25 +469,6 @@ fn the_key_opening_hides_the_keys_at_real_sizes() {
     }
 }
 
-/// The folded lane of each word `(u, c)` of `lanes`, `c < t`, by itself, as `K` words.
-fn folded_columns(lanes: &[usize], t: usize, challenges: &[FoldChallenges]) -> Vec<Vec<F64>> {
-    let mut columns = Vec::new();
-    for &u in lanes {
-        for c in 0..t {
-            let mut f = vec![F128::ZERO; t * LANES];
-            f[c * LANES + u] = F128::ONE;
-            columns.push(
-                level0(f, &[], challenges)
-                    .1
-                    .iter()
-                    .flat_map(|v| v.to_limbs().map(F64))
-                    .collect(),
-            );
-        }
-    }
-    columns
-}
-
 /// Lemma Pad's and Lemma K's base cases (`doc/zk-mode.md`, section 3.7), from which an induction on the degree
 /// gives every size: the paddings' words below coefficient 2 on the key stack's eight lanes fold onto all of the
 /// 9-word target (degree 4 after the common factor of the last three rounds, the top coefficient in
@@ -593,4 +525,62 @@ fn the_stack_ood_answer_is_masked_on_the_kernel() {
         }
         assert!(level0(f, &[], &challenges).1.iter().all(|&v| v == F128::ZERO));
     }
+}
+
+/// The prover's hiding checks (`crate::zk_checks`) pass at random challenges, at real sizes, and fail where their
+/// lemma does: a round whose root lies in `K`.
+#[test]
+fn the_hiding_checks_pass_at_random_challenges() {
+    use crate::zk_checks::{KEY_CHECK_WEIGHT_COEFFICIENTS, eq_at, key_opening_ok, stack_opening_ok};
+    let mut rng = StdRng::seed_from_u64(0xC4EC);
+    let mut e = || F128::from_limbs([rng.random(), rng.random()]);
+    for kappa in [10usize, 12] {
+        let mut challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
+            .map(|_| FoldChallenges { alpha: e(), beta: e() })
+            .collect();
+        let z0: Vec<F128> = (0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect();
+        let p: Vec<F128> = (0..kappa + 2).map(|_| e()).collect();
+        // The batched weight as the opening builds it: the claims' on the key lanes, the OOD and group claims' `eq`.
+        let (l_ood, l_group) = (e(), e());
+        let weight: Vec<F128> = (0..KEY_CHECK_WEIGHT_COEFFICIENTS * LANES)
+            .map(|j| {
+                let (c, u) = (j / LANES, j % LANES);
+                let index = (u << kappa) + c;
+                let claims = if verifier::zk::KEY_DATA_LANES.contains(&u) {
+                    e()
+                } else {
+                    F128::ZERO
+                };
+                let group = if u < 4 { l_group * eq_at(&p, index) } else { F128::ZERO };
+                claims + l_ood * eq_at(&z0, index) + group
+            })
+            .collect();
+        for group in [4usize, 20, 60] {
+            assert!(
+                stack_opening_ok(&challenges, kappa, group, &z0),
+                "kappa {kappa}, group {group}"
+            );
+        }
+        assert!(key_opening_ok(&challenges, kappa, &weight, &z0, &p), "kappa {kappa}");
+        // Round 4's root in `K`: `alpha_4 = beta_4 k`.
+        challenges[3].alpha = challenges[3].beta.mul_base(F64(7));
+        assert!(!stack_opening_ok(&challenges, kappa, 4, &z0));
+        assert!(!key_opening_ok(&challenges, kappa, &weight, &z0, &p));
+    }
+}
+
+/// The checks' serial level 0 is the opening's: the same tables and folded lane as [`Dense`] on a random vector.
+#[test]
+fn level0_matches_dense() {
+    let mut rng = StdRng::seed_from_u64(0x1E0);
+    let mut e = || F128::from_limbs([rng.random(), rng.random()]);
+    let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
+        .map(|_| FoldChallenges { alpha: e(), beta: e() })
+        .collect();
+    let f: Vec<F128> = (0..40 * LANES).map(|_| e()).collect();
+    let w: Vec<F128> = (0..40 * LANES).map(|_| e()).collect();
+    assert_eq!(
+        level0(f.clone(), &w, &challenges),
+        crate::zk_checks::level0_dense(f, &w, &challenges)
+    );
 }

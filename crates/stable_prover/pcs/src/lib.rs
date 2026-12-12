@@ -11,6 +11,7 @@ mod whir;
 mod whir_induce;
 mod whir_lanes;
 mod xmul;
+pub mod zk_checks;
 
 // Merkle leaves and the ring switch read words as their bytes, which are the little-endian ones the verifier hashes.
 const _: () = assert!(cfg!(target_endian = "little"));

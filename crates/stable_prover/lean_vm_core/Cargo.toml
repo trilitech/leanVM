@@ -18,5 +18,6 @@ tracing.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+pcs = { package = "stable_pcs", path = "../pcs", features = ["test-hooks"] }
 primitives = { package = "stable_primitives", path = "../primitives", features = ["test-util"] }
 zkdsl_compiler.workspace = true

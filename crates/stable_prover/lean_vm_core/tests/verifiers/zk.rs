@@ -95,7 +95,8 @@ fn zk_proofs_verify_only_in_their_mode() {
     assert!(verify_zk(&program, &other, &proof).is_err(), "another statement");
 }
 
-/// The default randomness, a seed from the operating system per stream: its proofs verify, and two differ.
+/// The default randomness, a seed from the operating system per stream: its proofs verify, pass the hiding checks at
+/// the first attempt, and two differ.
 #[test]
 fn os_seeded_zk_proofs_verify_and_differ() {
     let program = program();
@@ -106,10 +107,42 @@ fn os_seeded_zk_proofs_verify_and_differ() {
             .unwrap()
             .0
     };
+    let before = pcs::zk_checks::rejections();
     let (first, second) = (prove(), prove());
+    assert_eq!(
+        pcs::zk_checks::rejections(),
+        before,
+        "honest challenges pass the hiding checks"
+    );
     assert!(verify_zk(&program, &public_input, &first).is_ok());
     assert!(verify_zk(&program, &public_input, &second).is_ok());
     assert_ne!(first, second);
+}
+
+/// A rejected attempt is proved again from fresh randomness (`doc/zk-mode.md`, section 4.9): with the stack opening's
+/// check forced to fail once, the proof verifies and is the one the stream's second attempt gives, not the first's;
+/// forced to fail every time, the prover stops after `MAX_ZK_ATTEMPTS` with an error.
+#[test]
+fn a_rejected_attempt_is_proved_again_from_fresh_randomness() {
+    use lean_vm_core::cpu::ProveError;
+    use pcs::zk_checks::{MAX_ZK_ATTEMPTS, force_rejections};
+    let program = program();
+    let (secret, _) = two_witnesses();
+    let (witness, public_input) = witness(secret);
+    let prove = |rng: &mut ZkStream| prove_zk(&program, &witness, public_input, RATE, rng);
+    let first = prove(&mut ZkStream::new([5; 32])).unwrap().0;
+    // The stream after one whole attempt: what a restart draws from.
+    let mut stream = ZkStream::new([5; 32]);
+    force_rejections(1);
+    let retried = prove(&mut stream).unwrap().0;
+    assert!(verify_zk(&program, &public_input, &retried).is_ok());
+    assert_ne!(retried, first, "the second attempt draws fresh randomness");
+    force_rejections(MAX_ZK_ATTEMPTS);
+    let refused = prove(&mut ZkStream::new([5; 32]));
+    assert!(matches!(
+        refused,
+        Err(ProveError::ZkChallengesRejected { attempts }) if attempts == MAX_ZK_ATTEMPTS
+    ));
 }
 
 /// A zk proof is a function of its witness and seed: one seed gives one proof, another seed another proof of the same

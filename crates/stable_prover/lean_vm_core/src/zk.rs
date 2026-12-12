@@ -136,7 +136,21 @@ pub(crate) fn prove_spartan(ps: &mut ProverState, sides: [Vec<F128>; 3], mask: &
     }
     ps.add_scalars(&[az[0], bz[0], cz[0]]);
     let gamma = ps.sample();
+    if !spartan_challenges_ok(alpha, &r, n_rows) {
+        ps.reject();
+    }
     (r, gamma)
+}
+
+/// Lemma S's check (`doc/zk-mode.md`, section 4.9): `alpha != 0`, so the round coefficients carry the mask, and the
+/// two dummy rows, the last of the `n_rows`, have nonzero weights `eq(r, row)` in the final evaluations.
+pub(crate) fn spartan_challenges_ok(alpha: F128, r: &[F128], n_rows: usize) -> bool {
+    let eq = |row: usize| {
+        (r.iter().enumerate()).fold(F128::ONE, |acc, (k, &rk)| {
+            acc * if (row >> k) & 1 == 1 { rk } else { F128::ONE + rk }
+        })
+    };
+    alpha != F128::ZERO && eq(n_rows - 2) != F128::ZERO && eq(n_rows - 1) != F128::ZERO
 }
 
 /// The key vector's entry weights as word weights: entry `e`'s value is `w_0 + y w_1`.
@@ -207,6 +221,23 @@ pub(crate) fn prove_outer(
 mod tests {
     use super::*;
     use verifier::zk::spartan;
+
+    /// Lemma S's check fails exactly where its lemma does: `alpha = 0`, or a dummy row's weight `eq(r, row)` zero (a
+    /// coordinate of `r` at 0 or 1 against that row's bit).
+    #[test]
+    fn the_spartan_check_fails_where_lemma_s_does() {
+        let r: Vec<F128> = (0..5u64).map(|k| F128::from_limbs([3 + k, 11 * k + 1])).collect();
+        let alpha = F128::from_limbs([5, 9]);
+        assert!(spartan_challenges_ok(alpha, &r, 20));
+        assert!(!spartan_challenges_ok(F128::ZERO, &r, 20));
+        // Row 18 has bit 1 set: `r_1 = 0` zeroes its weight; row 19 has bit 2 clear: `r_2 = 1` zeroes its.
+        let mut zero = r.clone();
+        zero[1] = F128::ZERO;
+        assert!(!spartan_challenges_ok(alpha, &zero, 20));
+        let mut one = r;
+        one[2] = F128::ONE;
+        assert!(!spartan_challenges_ok(alpha, &one, 20));
+    }
 
     /// The outer Spartan's proof verifies, and its claims hold against the sides and the mask.
     #[test]
