@@ -98,7 +98,7 @@ The prover takes one source of randomness, the trait `verifier::zk::ZkRandomness
 
 1. the stack's random group, paddings and salts (section 3.4, steps 1 to 3);
 2. the key vector (section 4.4): for each of the two dummy rows, `u` then `v` (`w = u v` is not drawn), then the outer mask's `1 + 2l` coefficients, then one key per hidden scalar, then one per auxiliary value; every entry is two words, the low limb first;
-3. the key commitment's random group, paddings and salts (section 3.4, steps 1 to 3, on the key stack).
+3. the key commitment's uniform lanes (lanes 0 to 3, then lane 7, each lane's words in stack order), paddings and salts (section 3.4, steps 2 and 3, on the key stack, section 4.4).
 
 No other value of the proof is random. The provided source is `ZkStream`, a counter-mode Keccak stream, so that the Lean model draws the same words from the same seed:
 
@@ -107,7 +107,7 @@ block b (b = 0, 1, ...):  state = [s_0, s_1, s_2, s_3, b, T, 0, ..., 0]   (25 la
                           Keccak-f[1600](state); words 16 b .. 16 b + 15 are lanes 0 to 15 of the result
 ```
 
-`s_0..s_3` are the 32-byte seed as four little-endian words, and the tag word `T` is the ASCII bytes of `"leanvmzk"` read as one little-endian word. A production caller draws the seed from the operating system; tests and the vector hook pass it explicitly. The seed must be secret and used for one proof only.
+`s_0..s_3` are the 32-byte seed as four little-endian words, and the tag word `T` is the ASCII bytes of `"leanvmzk"` read as one little-endian word. A production caller draws the seed from the operating system (`cpu::os_zk_stream`, the default); tests and the vector hook pass it explicitly. The seed must be secret and used for one proof only.
 
 ### 3.3 The zk layout
 
@@ -118,7 +118,7 @@ Let the plain layout place `placed` words, and write `lanes(m) = ceil(placed / 2
 - lanes `g(m)` to `g(m) + 3`: the random group, uniform `K` words;
 - lanes past `g(m) + 3`: absent, zero, not encoded, as in a plain proof.
 
-The committed lanes are the first `n = g(m) + 4`. No claim's weight reaches the random group, except the OOD claim's, whose value it masks. Let `kappa = m - 6`, `r` the log inverse rate, `q_0` level 0's zk query count (`WHIR_QUERIES_ZK`, section 3.6), and
+The committed lanes are the first `n = g(m) + 4`. No claim's weight reaches the random group, except the OOD claim's, whose value it masks. The key commitment has a layout of its own (section 4.4). Let `kappa = m - 6`, `r` the log inverse rate, `q_0` level 0's zk query count (`WHIR_QUERIES_ZK`, section 3.6), and
 
 ```text
 npad = q_0 + 2,   s = e_(kappa + r) = K(2^(kappa + r))
@@ -171,20 +171,23 @@ Level 0's code is the padded code, of dimension `2^kappa + 6 + npad`, so level 0
 
 So for a fixed folded oracle the triple `(L, H, PF)` is unique, and the prover's choice of `(H, PF)` fixes `L`, hence the running claim. Before this fix `M` was `What_kappa(X + s)` alone (`Z = 1`, degree 0 < f): then `(L + c Delta, H + Delta, PF + Delta)` gives the same oracle for any `Delta` of degree below `f`, and the prover moved the claim at will (`dfac8660b2`'s `a_zk_opening_accepts_a_value_moved_between_its_parts`; the review of `3193114e28`). `a_zk_opening_refuses_a_value_moved_between_its_parts` checks that the move is refused for `Delta = X_0`, a random `Delta` of degree below `f` and one as long as `padfold`, in both openings.
 
-### 3.7 What stage 1 hides
+### 3.7 What level 0 hides
 
-Fix the statement, the shape and the challenges. Write `x_1, ..., x_q` for level 0's opened points (`q <= q_0 = npad - 2`), `(alpha_k, beta_k)` for the six lane-fold rounds' challenges, and `w_u(X) = prod_(k : u on the F side of round k) (alpha_k + beta_k X)` for lane `u`'s fold weight, so that `padfold = sum_u w_u R_u`. Stage 1's claim is simulation, not uniformity:
+Fix the statement, the shape and the challenges. Write `x_1, ..., x_q` for level 0's distinct opened points (`q <= q_0 = npad - 2`), `(alpha_k, beta_k)` for the six lane-fold rounds' challenges, and `w_u(X) = prod_(k : bit k - 1 of u is 0) (alpha_k + beta_k X)` for lane `u`'s fold weight (`u` on the `F` side of round `k`), of degree `6 - popcount(u)`. After the rounds the folded lane is `P = sum_u w_u f_u = L + What_kappa H`, `L = P mod What_kappa` its low part (the next level's message), `H` its high part, and `padfold = sum_u w_u R_u`. This section's first version claimed the random group made `P`, its high part and the lane-fold tables uniform. It does not (the review of `3193114e28`, and `whir_hiding.rs`): only lane 0 reaches `P`'s top coefficient, `H_5 = prod_k beta_k * (lane 0's top word)`, and the tables leak whatever the group's place. What each opening reveals at level 0 is now chosen so that a random part masks it.
 
-1. **The folded lane.** The random group makes `f^(1)`, the high part and the OOD answer uniform, except when the group's four fold weights fail to span `E` over `K` (probability below `2^-120`). Every message after level 0's lane fold is a function of `f^(1)` and the challenges.
-2. **The opened rows and `padfold`.** Given `f^(1)`, the pair (opened rows, `padfold`) is uniform on the set `S` of pairs that satisfy:
-   - the level-0 check at each `x_i`: the row folded by the rounds, plus `What_kappa(x_i + s) padfold(x_i)`, is `f^(1)`'s encoding at `x_i`;
-   - divisibility: `padfold` is divisible by `D(X)`, the common factor of the committed lanes' weights `w_u` (of degree 3 for `n <= 8`, 2 for `n <= 16`, 1 for `n <= 32`, 0 above);
-   - the top coefficient: `padfold`'s coefficient of degree `npad + 5` lies in `K * prod_k beta_k` (only lane 0 reaches degree 6, and `R_0` has coefficients in `K`).
+**The stack's opening** (section 4.6) sends level 0's tables, `padfold` and `H` under keys. What it reveals of level 0 in the clear is `L` (every later message of the opening is a function of `L` and the challenges, and the next level's root binds it), the OOD answer `y_0 = <eq(z_0, .), stack>`, and the opened rows with their salts and paths.
 
-   `S` depends on the data only through `f^(1)`'s values at the opened points, so two stacks with the same such values give the same distribution. This holds when the paddings' map onto `S` is onto, a rank condition on `(alpha_k, beta_k)` and the opened points. The formal model has checked it numerically (`n = 8, 12, 36`) and found the rank of `(rows, padfold)` short of the whole check set by `7, 5, 5, 3, 3, 1, 1` for `n = 8, 12, 16, 20, 32, 36, 64`, which is the two constraints above. The probability of its failure over the challenges is not bounded yet (section 6).
-3. **The root and the paths.** After the opened rows and `padfold`, the paddings keep only `2n - 16 + deg D` free words jointly over all unopened leaves (7 at `n = 8`), so they cannot hide the unopened leaves. The salts do: each unopened leaf's salt is 256 uniform bits independent of everything else the proof reveals, so in the random-permutation model the simulator sends a uniform root and uniform siblings, and a distinguisher making `Q` permutation queries tells them apart with probability at most about `Q L 2^-256` over the `L` leaves.
+> **Lemma R (the rows).** For each committed lane `u`, its symbols at `x_1, ..., x_q` are `f_u(x_i) + M(x_i) R_u(x_i)` with `M(x_i) != 0` (section 3.4). `R_u` has `npad >= q + 2` uniform coefficients and appears nowhere else in the clear (`padfold` is hidden), and evaluation at `q <= npad` distinct points is onto `K^q`. So the opened rows are uniform and independent of everything else the proof shows.
 
-Stage 1 alone does not hide the six lane-fold messages. Stage 3 hides them with the group claim instead of pads (section 4.6); this changes stage 1's opening, see section 4.10.
+> **Lemma L (the low part and the OOD answer).** Let the group be lanes `g, ..., g + 3`, `g = g(m)` a multiple of 4, so that `w_(g + 3) = C`, `w_(g + 2) = gamma_1 C`, `w_(g + 1) = gamma_2 C`, `w_g = gamma_1 gamma_2 C` with `gamma_k = alpha_k + beta_k X` and `C` the product of the factors of rounds 3 to 6 that `g`'s bits leave on the `F` side. Since `L = P mod What_kappa`, the group's share of `L` is `C (a + gamma_1 b + gamma_2 c + gamma_1 gamma_2 d) mod What_kappa`, `a, b, c, d in K[X]` of degree below `2^kappa` the group's lanes. Write `gamma_k = gamma_k0 + y gamma_k1`, `gamma_k1 = Im(alpha_k) + Im(beta_k) X in K[X]`. If (i) `C` has no root in `V_kappa = {0, ..., 2^kappa - 1}` (the roots of `What_kappa`) and (ii) `gcd(gamma_11, gamma_21, What_kappa) = 1`, the map from the group's words to `L` is onto `E[X] / (What_kappa)`: by (i) `C` is a unit modulo `What_kappa`, by (ii) the `y`-parts `gamma_11 b + gamma_21 c` reach every residue, and `a` the `K`-parts. Then `L` is uniform whatever the data. (i) fails only if some `-alpha_k / beta_k` lies in `V_kappa`, a set of `2^kappa` elements of `K`: probability at most `4 * 2^(kappa - 128)`. (ii) fails only if both `-Im(alpha_k) / Im(beta_k)`, `k = 1, 2`, lie in `V_kappa` (or an `Im(beta_k)` is zero): probability at most `(2^kappa + 1)^2 / 2^128`. The OOD answer is one more `E` coordinate: its weight `eq(z_0, .)` restricted to the kernel of the group's map onto `L` (of `K`-dimension `2^(kappa + 1)`) must have `K`-rank 2. That is the non-vanishing of a `2 x 2` minor, a polynomial of degree at most `2 (kappa + 6)` in `z_0`'s `K`-coordinates (each `eq(z_0, i)` has degree `kappa + 6`). Once that polynomial is nonzero, Schwartz-Zippel over `K` bounds its vanishing by `2 (kappa + 6) / 2^64 < 2^-57` for `kappa <= 24`: the term `epsilon_ood` of section 4.9. That it is nonzero is checked numerically (`whir_hiding.rs`, at `kappa <= 6`), not proved for every `kappa`.
+
+So the simulator draws `L` uniform, `y_0` uniform (given `L`), and the rows uniform, as in Lemma R.
+
+**The key commitment's opening** (section 4.7) sends everything in the clear: its tables, `L_K`, `H_K`, the group claim's value, `padfold`, the OOD answer and the rows. Its layout (section 4.4) puts uniform words at lanes 0 to 3 and 7, the keys at lanes 4 to 6; its claims' values are public (the row claim's and the mask claim's, section 4.5). Its masking is a rank condition: with `A_r` the map from the uniform words and the paddings to every value revealed, `A_d` the map from the key words, and `P` the claims' map, the opening reveals nothing of the keys past the claims' values iff `rank [[A_r, A_d], [0, P]] = rank A_r + rank P`. Over the challenges this is again the non-vanishing of a minor of `A_r`, a polynomial in the challenges' `K`-coordinates. `whir_hiding.rs` checks it at random challenges for `kappa = 4` to `7` and one to three key lanes, and finds that the group claim is needed (without it the tables leak). It is not checked at the real `kappa >= 10`, where the rank computation is out of a unit test's reach, and its failure probability is not bounded: this is the term `epsilon_K` of section 4.9, open (section 6).
+
+**The root and the paths.** After the opened rows, an unopened leaf's lanes are still masked by the paddings only jointly, so the salts hide it: each unopened leaf's salt is 256 uniform bits independent of everything else the proof reveals, so in the random-permutation model the simulator sends a uniform root and uniform siblings, and a distinguisher making `Q` permutation queries tells them apart with probability at most about `Q N 2^-256` over the `N` leaves.
+
+**The rank test** (`crates/stable_prover/pcs/src/whir_hiding.rs`) is the permanent check of both openings: every value level 0 reveals at once, the rows of every committed lane and `padfold` included, as a `K`-linear map of the data and of the uniform words and paddings, at random challenges; the leak is `rank [[A_r, A_d], [0, P]] - rank A_r - rank P` `K` words. The stack's opening leaks nothing at every data lane count from 1 to 60 (`kappa` 4 and 5, and 6 at five counts) and does if its high part is revealed; the key commitment's leaks nothing past its claims (`kappa` 4 to 7) and does without its group claim; the opening as first built leaks.
 
 ### 3.8 Vectors
 
@@ -200,9 +203,9 @@ Stages 2 and 3 implement (B') items 1 and 3 on top of stage 1. The plain protoco
 
 1. Setup, the stack's commitment and its OOD sample, as in stage 1.
 2. The record's counts: three scalars, `hidden`, `aux` and `rows`, each a `K` element below `2^32` in the low word, the high word zero (section 4.3).
-3. The key commitment: a zk-mode commitment (stage 1, sections 3.3 and 3.4) of the key vector's words (section 4.4), its root and its OOD sample. Its random group, paddings and salts are drawn after the key vector.
+3. The key commitment: a zk-mode commitment (stage 1, section 3.4) of the key vector's words in its own layout (section 4.4), its root and its OOD sample. Its uniform lanes, paddings and salts are drawn after the key vector.
 4. The hidden section (section 4.2), its bus grind the plain one.
-5. The stack's opening (section 4.6), with the group claim and the revealed claim.
+5. The stack's opening (section 4.6), its level-0 tables, `padfold` and high part under keys.
 6. The bus's bytecode check, recorded (section 4.3).
 7. The auxiliary values, each under its key (section 4.3).
 8. The outer proof (section 4.5).
@@ -212,7 +215,7 @@ Stages 2 and 3 implement (B') items 1 and 3 on top of stage 1. The plain protoco
 
 The hidden section runs from the bus's first message to the Keccak reduction's last bit slice: the bus GKR's roots, rounds and layer values and its leaf claims' column values; the bytecode share; the table sumcheck's rounds and column values; the Keccak reduction's claims, rounds, layer values and slices. Every `E` scalar the prover sends there is sent as `x + k_i`, `k_i` the `i`-th hidden key, `i` counting from zero in transcript order. A scalar's two limbs are XORed with the key's (addition in `E`). Grinding nonces are not scalars and are never padded; the transcript absorbs the sent bytes, so every challenge is a function of the sent values, as in a plain proof.
 
-The ring switch sends nothing, so the opening starts outside the hidden section. Its lane-fold messages, its later levels and its queries are sent in the clear (section 4.6).
+The ring switch sends nothing. The stack's opening hides its level-0 lane-fold tables, `padfold` and high part the same way, as hidden scalars numbered after the Keccak slices' (section 4.6); its later levels and its queries are sent in the clear.
 
 ### 4.3 The record
 
@@ -238,7 +241,7 @@ The key vector is a list of `E` entries:
 [k'_0, ..., k'_(aux - 1)]    the auxiliary values' keys
 ```
 
-`l = max(1, ceil(log2(rows + 2)))`. Entry `e` is the words `2e` (low limb) and `2e + 1` (high limb) of a stack of `2^m` words, `m` the least at least `MIN_STACKED_LOG` that holds them, the rest zero; the stack is committed in zk mode (stage 1), its lanes and its random group as in section 3.3. A linear claim `sum_e c_e entry_e` on the key vector is the claim with word weights `(c_e, c_e y)` on words `(2e, 2e + 1)`, `E = K + K y`.
+`l = max(1, ceil(log2(rows + 2)))`. Entry `e` is the key words `2e` (low limb) and `2e + 1` (high limb). The key commitment's stack has `2^m` words, lanes of `2^kappa = 2^(m - 6)`, `m` the least at least `MIN_STACKED_LOG` whose lanes 4 to 6 hold the key words and that has a zk query table at `(m, r)` (`verifier::zk::zk_key_stack`). Its committed lanes are the first 8: lanes 0 to 3 and lane 7 uniform words, the key words from lane 4 on (word `j` at stack word `4 * 2^kappa + j`), zero to the end of lane 6. It is committed in zk mode (section 3.4). Its opening is in the clear, so its uniform lanes must mask it: lane 0 reaches the folded lane's top coefficient, lane 7 sets every fold bit the key lanes set, and the group claim (section 4.7) masks the tables (section 3.7). A linear claim `sum_e c_e entry_e` on the key vector is the claim with word weights `(c_e, c_e y)` on words `(2e, 2e + 1)`, `E = K + K y`.
 
 ### 4.5 The outer proof
 
@@ -256,16 +259,21 @@ The verifier derives `g(r) = (claim + a b + c) / alpha`. Two linear claims on th
 
 ### 4.6 The stack's opening in zk mode
 
-The opening's claims are those of a plain proof, whose values are now nodes, and the stack's OOD claim, whose value is public. A zk-mode opening (of either stack) adds two steps to stage 1's:
+The opening's claims are those of a plain proof, whose values are now nodes, and the stack's OOD claim, whose value is public; the batching is a plain proof's, the target `sum_i lambda^i v_i` a node. The opening is stage 1's, with level 0's messages hidden:
 
-- **The group claim**, before the batching: the verifier samples a point `p` of `kappa + 2` variables; the prover sends `mu`, the multilinear of the stack's aligned slice that holds the random group (offset `g(m) 2^kappa`, `kappa + 2` variables) at `p`, in the clear; then the prover grinds `BATCH_GRINDING_BITS` and the batching challenge follows. The group claim is batched last. Its weight puts a uniform coefficient on the random group, so the batched weight's restriction to the group is uniform and the lane-fold messages, sent in the clear, are masked by the group.
-- **The revealed claim**: right after level 0's lane-fold rounds, before `padfold`, the prover sends `c_1 = <w, P_low>`, the running claim. The verifier runs level 0's rounds from the claim `0`, so that its running claim is `slope * target + offset` with `slope` the product of the rounds' factors, and records the check `slope * target + offset = c_1` (`target` the batched claim, a node); the opening then continues from `c_1` in the clear.
+- **Level 0's lane-fold tables** (six rounds of four `E` scalars), **`padfold`** (`npad + 6`) and **the high part** (6) are sent under keys: hidden scalars, numbered after the Keccak slices' in transcript order (tables, then `padfold`, then, after the next level's root, the high part). The prover sets the transcript's hiding around them (`pcs::whir::open`'s `hide`).
+- **The claim is a node through every level.** The verifier's running claim starts at the target and takes each round's affine update `u_0 + beta c_0 + alpha (u_0 + claim + alpha w + beta (c_0 + c_1))`, linear in the hidden tables with public coefficients; level 0's query batch is `sum_q lambda_q (fold(row_q) + What_kappa(x_q) H(x_q) + M(x_q) padfold(x_q))`, linear in `H` and `padfold` with public coefficients (summed over the queries first); every later level's messages are public. The tail sumcheck derives its implied coefficient from the claim, so the claim stays a node to the end, and the terminal check `weight * folded(tail) = claim` is one row of the record (`(l + r) * 1 = 0`). No value of the opening in the clear is a function of the data but through `L`, the OOD answer and the rows (section 3.7).
+- **No group claim, no revealed claim.** The first version of this section added a group claim and revealed the running claim `c_1` after level 0; both are gone. `c_1 = slope * target + offset`, with the tables public, revealed the target, one witness functional per proof (the review of `3193114e28`, point 2), and the group claim did not mask the tables at any placement (section 3.7).
 
-The prover's claim order is the verifier's: the ring switch's claim, the point claims, the OOD claim, then the group claim.
+The prover's claim order is the verifier's: the ring switch's claim, the point claims, then the OOD claim.
 
 ### 4.7 The key commitment's opening
 
-The row claim, the mask claim and the key stack's OOD claim, in that order, are opened on the key stack as in section 4.6 (the group claim last); their values are public, so the revealed claim is checked on the spot. The prover's level 0 for it is a dense weight (`pcs::open_dense`).
+The row claim, the mask claim and the key stack's OOD claim, in that order, then the group claim, are opened on the key stack. Their values are public, so the opening runs in the clear (`ZkOpening::Clear`), its claim an `E` value checked as in a plain proof. Its level-0 messages cannot go under keys, which would be keys of the vector being opened; the layout masks them instead (section 4.4):
+
+- **The group claim**, before the batching: the verifier samples a point `p` of `kappa + 2` variables; the prover sends `mu`, the multilinear of the aligned slice of lanes 0 to 3 (the uniform group, stack words `0` to `4 * 2^kappa - 1`) at `p`, in the clear; then the prover grinds `BATCH_GRINDING_BITS` and the batching challenge follows. The group claim is batched last. It puts a uniform weight on the group, which the tables need (section 3.7).
+
+The prover's level 0 for it is a dense weight (`pcs::open_dense`), its claims' weights placed from lane 4.
 
 ### 4.8 Soundness
 
@@ -282,11 +290,11 @@ The target is the plain protocol's: round by round, every verifier message's err
 | the plain messages: the bus fingerprint and GKR, the table sumcheck, the Keccak reduction, the ring switch | the plain error on `(g*, k*)`'s values | the plain grinds |
 | the stack's OOD point `z_0` | `C(L_0, 2) m / |E|` at the padded degree | 15 bits (zk table) |
 | the key commitment's OOD point `z_K` | `C(L_K, 2) m_K / |E|` at the padded degree | 15 bits (zk table at `(m_K, r)`) |
-| a group claim's point `p` | none: a claim is true or false at any point, and one more claim cannot help the prover | none |
-| each opening's batching `lambda` (the group claim and, on the key stack, the row, mask and OOD claims among the `J <= MAX_STACKED_CLAIMS` claims) | `(J + 1) L / |E|` | 13 bits (zk table) |
+| the key opening's group claim's point `p` | none: a claim is true or false at any point, and one more claim cannot help the prover | none |
+| each opening's batching `lambda` (on the key stack, the row, mask, OOD and group claims among the `J <= MAX_STACKED_CLAIMS` claims) | `(J + 1) L / |E|` | 13 bits (zk table) |
 | each opening's fold rounds, OOD points, queries and tail | as the zk table's search | the PCS's grinds |
-| the revealed claim `c_1` | none: the record's row `slope * target + offset = c_1` is an identity, and when it holds `c_1` is the plain verifier's running claim | none |
-| the record | none: its rows hold at `(k*, aux)` exactly when the plain checks pass at the `x_i` (a product row fixes its auxiliary value, an inverse row requires a nonzero value, an equality row is the equality) | none |
+| the stack opening's hidden level-0 messages | none: each is fixed as `sent - k*` when sent, and by Lemma U (section 3.6) `H` and `padfold` fix the low part, so the claim the record carries is the plain verifier's | none |
+| the record | none: its rows hold at `(k*, aux)` exactly when the plain checks pass at the `x_i` (a product row fixes its auxiliary value, an inverse row requires a nonzero value, an equality row is the equality, the opening's terminal row included) | none |
 | the outer proof's `tau` | `l / |E|`: `sum_x eq(tau, x) F(x)` is the multilinear extension of `F` on the cube, nonzero when a row fails | `grinding_bits(l)` (new, section 4.11) |
 | `alpha` | `2 / |E|`: a false sum survives `F + alpha g` for one `alpha`, and `alpha = 0` | none |
 | each of the `l` rounds | `3 / |E|` (the eq factor times a quadratic) | `grinding_bits(3) = 0` |
@@ -298,27 +306,69 @@ Every entry is at most `2^-125`, and the protocol's round-by-round error is the 
 
 ### 4.9 What a zk-mode proof hides
 
-The simulator, given the statement and the shape:
+The target is honest-verifier zero knowledge of the public-coin protocol at the public shape, its hashes in the random-permutation model; the Fiat-Shamir proof is then simulated by programming the sponge's outputs at the challenges, as usual, and each grinding nonce is recomputed from the simulated transcript as the prover finds it. None of this is formalized.
 
-- samples every hidden scalar and auxiliary value uniformly: each is its value plus a fresh key, and the keys reach the rest of the proof only through the key commitment's opening;
-- simulates the outer proof as Libra's: `s_g` and the rounds are masked by `g`, whose `1 + 2l` coefficients appear only in `s_g`, the round messages and the mask claim; `a, b, c` are masked by the dummy rows, which enter the row claim with nonzero weights `eq(r, x)` except with probability `2 / |E|`;
-- simulates both openings as stage 1's (section 3.7), the group claim's `mu` and the lane-fold messages being uniform by the random group, and the revealed claim `c_1` a function of `f^(1)` and the challenges.
+**What a proof reveals.** In transcript order, with what masks it:
 
-The two tests below check the shape of this argument on real proofs, not the argument itself: `zk_proofs_look_uniform_past_their_shape` (two witnesses of one public input, each from its own seed: no sent value repeats at its place, and the bits of the sent scalars and of the opened symbols are balanced, overall and bit by bit) and `zk_proofs_of_two_witnesses_have_one_shape`. A seed must be used for one proof only: two proofs from one seed share their keys, and the hidden values the two runs share then repeat.
+| sent | masked by |
+| --- | --- |
+| the announced shape, the record's counts | nothing: the public shape (`zk_proofs_of_two_witnesses_have_one_shape`) |
+| the stack's root; its OOD answer `y_0` | the salts (Lemma M); the random group (Lemma L) |
+| the key commitment's root; its OOD answer | the salts; the key layout's uniform lanes (Lemma K) |
+| every hidden scalar: the bus, the bytecode share, the table sumcheck, the Keccak reduction, the stack opening's level-0 tables, `padfold` and high part | its key (Lemma P) |
+| the stack opening's later levels: roots, high parts, OOD answers, tables, the final lane, the tail sumcheck | functions of `L` and the challenges; `L` uniform (Lemma L) |
+| the stack opening's level-0 rows, salts and paths | the paddings (Lemma R), the salts (Lemma M) |
+| the auxiliary values | their keys (Lemma P) |
+| the outer proof's `s_g`, `2l` round coefficients, `a, b, c` | the mask and the dummy rows (Lemma S) |
+| the key commitment's opening, all of it | the key layout's uniform lanes and paddings, given its claims' public values (Lemma K) |
+
+Grinding nonces are a function of the transcript before them.
+
+**The lemmas**, each a statement about one part, for fixed challenges unless it says otherwise:
+
+- **Lemma P (pads).** A hidden scalar is sent as `x + k`, `k` a fresh uniform entry of the key vector used for no other scalar. If `k` appears nowhere else in the view, `x + k` is uniform and independent of `x` and of the rest of the view. (One seed per proof: two proofs from one seed share their keys.)
+- **Lemma M (Merkle).** A level-0 leaf hashes its 256-bit uniform salt with its row. In the random-permutation model, the root and the siblings of the opened paths, with the unopened leaves' contents replaced by uniform salts and zero lanes, are distributed within `Q N 2^-256` of the real ones, `Q` the distinguisher's permutation queries, `N` the leaves.
+- **Lemma R (rows)** (section 3.7): the stack opening's opened rows are uniform and independent of the rest, perfectly, given that `padfold` is hidden.
+- **Lemma L (low part and OOD answer)** (section 3.7): given `y_0`'s weight and the fold challenges, `(L, y_0)` is uniform except with probability `epsilon_L + epsilon_ood` over the challenges, `epsilon_L <= 4 * 2^(kappa - 128) + (2^kappa + 1)^2 / 2^128` and `epsilon_ood <= 2 (kappa + 6) / 2^64` (once its polynomial is nonzero, checked numerically).
+- **Lemma S (outer proof, Libra).** The sent `s_g = g_c + sum_j tau_j (g_j0 + g_j1)`, round `i`'s coefficients 1 and 2, which contain `alpha g_i0` and `alpha g_i1` (`g_i0, g_i1` in no earlier message), and `a, b`, which contain `e_1 u_1 + e_2 u_2` and `e_1 v_1 + e_2 v_2` with `e_j = eq(r, dummy_j)`: the map from the mask and the dummy operands onto them is triangular, so they are uniform when `alpha != 0` and `e_1, e_2 != 0`, which fails with probability at most `3 / |E|`. `c = ... + e_1 u_1 v_1 + e_2 u_2 v_2` is, given `a, b`, a non-degenerate quadratic in the two remaining free operands, within `2 / |E|` of uniform. The mask claim's value and the row claim's value are then the verifier's own functions of these.
+- **Lemma K (key opening).** Given the values of its row, mask and OOD claims, the key commitment's opening (tables, folded lane, group claim's value, `padfold`, rows) is distributed independently of the key vector, except with probability `epsilon_K` over its challenges: the rank condition of section 3.7, checked numerically at `kappa <= 7`, with no bound on `epsilon_K` yet (section 6). The key commitment's OOD answer is one of the masked values.
+
+**The simulator**, given the statement and the shape:
+
+1. samples every challenge uniformly (the honest verifier's), and the stack's and the key commitment's salts;
+2. samples `L` uniform in `E[X] / (What_kappa)` and `y_0` uniform; computes the stack's root over salted leaves whose opened rows are uniform words and whose unopened ones are salts and zeros;
+3. samples every hidden scalar and auxiliary value uniform;
+4. runs the stack opening's later levels as the honest prover does on `L` with the honest weight (public), and sends uniform words for level 0's opened rows;
+5. samples the outer proof's `s_g`, round coefficients and `a, b` uniform and `c` as Lemma S says, and derives the row and mask claims' values as the verifier does;
+6. picks any key-stack content whose row, mask and OOD claims take those values and the sampled OOD answer (three linear conditions), uniform lanes and paddings, and runs the honest key opening on it.
+
+**The hybrids**, from the real proof to the simulator's:
+
+| hybrid | change | distance |
+| --- | --- | --- |
+| H1 | the roots and paths of both commitments from salts and zero unopened leaves (Lemma M) | `2 Q N 2^-256` |
+| H2 | the key opening from a made-up key stack with the same claim values (Lemma K) | `epsilon_K` |
+| H3 | the outer proof's messages as step 5 (Lemma S) | `5 / |E|` |
+| H4 | every hidden scalar and auxiliary value uniform: after H1 to H3 the keys appear nowhere else (Lemma P) | 0 |
+| H5 | `L` and `y_0` uniform (Lemma L), level 0's rows uniform (Lemma R: `padfold` is uniform after H4) | `epsilon_L + epsilon_ood` |
+
+H5 is the simulator's view. **Total**: `epsilon_ZK <= 2 Q N 2^-256 + 5 / |E| + epsilon_L + epsilon_ood + epsilon_K`. All terms but `epsilon_K` are below `2^-57` for `kappa <= 24`; `epsilon_K` is open.
+
+The tests that check the shape of this argument on real proofs: `zk_proofs_look_uniform_past_their_shape` (two witnesses of one public input, each from its own seed: no sent value repeats at its place, and the bits of the sent scalars and of the opened symbols are balanced, overall and bit by bit), `zk_proofs_of_two_witnesses_have_one_shape`, and `whir_hiding.rs` for Lemmas L, R and K's rank conditions.
 
 ### 4.10 Changes to stage 1
 
 For the model of stage 1 (`leanVM-zk-formal`), what stages 2 and 3 change in what section 3 specifies:
 
-1. **The group claim** (section 4.6) is added to every zk-mode opening, the stack's included: a point of `kappa + 2` variables sampled before the batching, `mu` sent in the clear, a grind of `BATCH_GRINDING_BITS`, and the claim batched last. Stage 1's opening had no such step.
-2. **The revealed claim** `c_1` is sent after level 0's lane-fold rounds and before `padfold`, in every zk-mode opening.
-3. **The lane-fold messages** are masked by the group claim instead of by pads: section 3.7's last item and (B') item 2 had them padded.
+1. **The group claim** (section 4.7; removed from the stack's opening by section 4.12) is added to every zk-mode opening, the stack's included: a point of `kappa + 2` variables sampled before the batching, `mu` sent in the clear, a grind of `BATCH_GRINDING_BITS`, and the claim batched last. Stage 1's opening had no such step.
+2. **The revealed claim** `c_1` is sent after level 0's lane-fold rounds and before `padfold`, in every zk-mode opening. Removed by section 4.12.
+3. **The lane-fold messages** are masked by the group claim instead of by pads: section 3.7's last item and (B') item 2 had them padded. Superseded by section 4.12: the stack's are under keys, the key commitment's masked by its layout.
 4. **After the stack's OOD answer**, the record's three counts and the key commitment (its root and OOD sample) come before the bus; the key commitment's random group and paddings are drawn after the key vector, so the draw order is section 3.2's.
 5. **The bus grind** is the plain one (it was 12 bits longer in `e7ef13baae` and `db3cd2cfa6`; section 4.11).
-6. **The stack opening's batched target** is a node: its check against `c_1` is recorded, not made in the clear. The opening's batching and its levels past level 0 are otherwise stage 1's.
+6. **The stack opening's batched target** is a node: its check against `c_1` is recorded, not made in the clear. The opening's batching and its levels past level 0 are otherwise stage 1's. Superseded by section 4.12: the claim is a node through every level.
 
 7. **Salted level-0 leaves** (section 3.4, steps 3 and 5): the prover draws `4` words per level-0 leaf after the paddings; a leaf hashes `4 + 64` words, the salt between the absent lanes' zeros and the row; an opened level-0 row is sent as `4 + n` words, salt first. This changes stage 1's wire format and draw order: stage-1 vectors made before this change (`12f6a54644`) no longer match.
-8. **The hiding claim** of section 3.7 is restated: (rows, `padfold`) is uniform on the set `S` cut out by the level-0 check, the divisibility by `D` and the top coefficient, given `f^(1)` (not uniform on the whole check set), and the root's simulation rests on the salts (the paddings keep `2n - 16 + deg D` free words jointly after `padfold`, not 256 bits per leaf).
+8. **The hiding claim** of section 3.7 is restated (and restated again by section 4.12): (rows, `padfold`) is uniform on the set `S` cut out by the level-0 check, the divisibility by `D` and the top coefficient, given `f^(1)` (not uniform on the whole check set), and the root's simulation rests on the salts (the paddings keep `2n - 16 + deg D` free words jointly after `padfold`, not 256 bits per leaf).
 
 The zk layout (section 3.3), the padded encoding, `padfold` and the zk IV are unchanged.
 
@@ -331,6 +381,19 @@ For the formal model, what changed after stages 2 and 3 were first committed (`e
 
 The wire format is otherwise unchanged, and so is the draw order.
 
+### 4.12 Changes after the review of `3193114e28`
+
+For the formal model, what the fixes after the independent review of `3193114e28` change. Stage-1 and stage-3 vectors made before them no longer match.
+
+1. **The padding multiplier** (section 3.4, step 4) is `M(X) = What_kappa(X + s) What_1(X + s) What_2(X + s)`, of degree `2^kappa + 6` (`verifier::whir::zk_padding_factor`, `ZK_PADDING_FACTORS = [kappa, 1, 2]`), not `What_kappa(X + s)`. With the old one, `M = What_kappa + c` for a constant `c`, and a prover could move any `Delta` of degree at most 5 between the low part, the high part and `padfold` (`(L + c Delta, H + Delta, padfold + Delta)`) and open the commitment to any value (`a_zk_opening_refuses_a_value_moved_between_its_parts`). Lemma U (section 3.6) is the new uniqueness argument.
+2. **The zk query table** (`WHIR_QUERIES_ZK`) is regenerated for level 0's degree `2^kappa + npad + 6 + ZK_PADDING_DEGREE` (`ZK_PADDING_DEGREE = 6`); level 0's counts rise by at most two, deeper levels are unchanged.
+3. **The stack's opening** (section 4.6): level 0's lane-fold tables, `padfold` and high part are hidden scalars, numbered after the Keccak slices'; no group claim, no `mu`, no `c_1`; the claim is a node from the batched target through every level to the terminal check, one row of the record. Its claims are the ring switch's, the point claims and the OOD claim.
+4. **A zk-mode opening's level 0 is never its final level** (`VerifierError::WhirShape`).
+5. **The key commitment's layout** (section 4.4): 8 committed lanes, lanes 0 to 3 and 7 uniform, the key words from lane 4 (`KEY_DATA_LANES = 4..7`), `m` the least with `3 * 2^(m - 6)` words of room and a zk table (`zk_key_stack`). Its group claim is on lanes 0 to 3 (`kappa + 2` variables at offset 0). Its opening is in the clear (`ZkOpening::Clear`).
+6. **The draw order** (section 3.2): the key commitment draws lanes 0 to 3, then lane 7, then its paddings and salts; the stack's random group is as before.
+7. **The hiding argument** is section 3.7's Lemmas R and L for the stack and the rank condition (Lemma K) for the key commitment, with section 4.9's hybrids. The rank test `whir_hiding.rs` replaces the `LevelZero` model.
+8. **The default randomness** is `cpu::os_zk_stream` (an OS seed). The stream itself is unchanged.
+
 ## 5. Formalization map
 
 What each step of the argument would reuse in `formal/`:
@@ -342,21 +405,30 @@ What each step of the argument would reuse in `formal/`:
 | the padded encoding | `Statement/Prover/Ntt.lean` (the encoder), `Statement/Verifier/Whir.lean` (`novelEval`, `Subspace`) |
 | `padfold` and the folds | `Statement/Prover/Whir.lean` (`mulXA`, `foldLanesA`), `Statement/Verifier/Whir.lean` (`foldRow`) |
 | soundness of the padded level 0 | the WHIR soundness under `lean_vm/LeanVM/Protocol/Whir/Sound/` at the padded degree, and the OOD binding (`Protocol/EndToEnd/Front/OodBind.lean`) |
-| hiding of the opening | new: the linear-algebra lemma of `thm:pcs-zk` (the group's weights span `E` over `K`; padding maps onto `K^t`), and programming the permutation on high-entropy leaves (the random-permutation model of `Statement/Probability.lean`) |
-| the draw order (3.2) | `ZkStream` words split in order: stack group, stack paddings, key vector, key group, key paddings (`the_record_holds_at_the_documented_keys` reads the key vector at that place) |
+| hiding of the opening | new: Lemma R (evaluation of the paddings at `q <= npad` points is onto), Lemma L (the group's map onto `E[X] / (What_kappa)` is onto under conditions (i) and (ii)), Lemma K's rank condition, and programming the permutation on high-entropy leaves (the random-permutation model of `Statement/Probability.lean`) |
+| the draw order (3.2) | `ZkStream` words split in order: stack group, stack paddings and salts, key vector, key lanes 0 to 3 and 7, key paddings and salts (`the_record_holds_at_the_documented_keys` reads the key vector at that place) |
 | the pads (4.2) | new: one lemma, a padded value is uniform and independent of the value |
 | the record (4.3) | the Lean verifier (`Statement/Verifier/*`) interpreted over a symbolic arithmetic: its checks over `E` hold at the opened values iff every recorded row holds at the keys (DHRR26, Lemma 4.3); the counts depend on the shape alone |
 | the outer proof (4.5) | the sumcheck lemmas (`Protocol/TableSumcheck.lean`'s sumcheck soundness) for soundness; Libra's mask lemma for hiding (new, the mask's `1 + 2l` coefficients against `l + 2` revealed functionals) |
-| the group claim (4.6) | new: the batched weight's restriction to the group is uniform given `lambda`, so the lane-fold messages and `mu` are uniform |
-| the revealed claim (4.6) | the fold round's affine map of the claim (`Statement/Verifier/Whir.lean`), iterated |
+| the key opening's group claim (4.7) | new: Lemma K's rank condition with the group claim's row |
+| the claim as a node (4.6) | the fold round's affine map of the claim (`Statement/Verifier/Whir.lean`), iterated, over a symbolic arithmetic as for the record |
+| uniqueness of the padded level 0 (3.6) | new: Lemma U, a degree count |
 | soundness (4.8) | the OOD separation lemma (`Protocol/EndToEnd/Front/OodBind.lean`) applied to the key commitment as to the stack, then the plain soundness proof on `(g*, k*)`; the sumcheck lemmas for the outer proof's `tau`, `alpha`, rounds and `gamma` |
 
 ## 6. Status
 
 - Implemented: sections 3 and 4 in the stable prover and `crates/verifier`, behind the zk entry points. The experimental prover, the guest, the Lean verifier and the aggregation are unchanged and accept no zk proof.
-- Tested (`crates/stable_prover/lean_vm_core/tests/verifiers/zk.rs`): zk proofs verify only in their mode; tampered proofs are refused; every sent scalar is bound; the proof is a function of the seed; two witnesses give one shape; the record holds at the keys read off the stream at their documented place and fails with one key changed; the uniformity statistics of section 4.9. The outer proof has a unit test of completeness and of a wrong row (`lean_vm_core::zk`), the recorder one of its rows and pull-back (`verifier::zk::record`). Plain proofs are bit-identical (`bench/tests/identical_proofs`).
-- Not established: the rank condition of section 3.7, item 2, is checked numerically, not bounded in probability; the zero-knowledge argument of section 4.9 is a sketch following the spec branch and DHRR26, not a proof; the soundness accounting of section 4.8 is written out but not formalized.
-- Costs: the measurements are in the commit messages. With the 12 bits removed (section 4.11), the zk prover's extra time is the second commitment, the record and the outer proof.
+- Tested (`crates/stable_prover/lean_vm_core/tests/verifiers/zk.rs`): zk proofs verify only in their mode; tampered proofs are refused; every sent scalar is bound; the proof is a function of the seed; two witnesses give one shape; the record holds at the keys read off the stream at their documented place and fails with one key changed; the uniformity statistics of section 4.9; an OS-seeded proof verifies. The PCS tests (`crates/stable_prover/pcs`): the forge of section 4.12 item 1 is refused, on both layouts and three directions; the rank test of section 3.7. The outer proof has a unit test of completeness and of a wrong row (`lean_vm_core::zk`), the recorder one of its rows and pull-back (`verifier::zk::record`). Plain proofs are bit-identical (`bench/tests/identical_proofs`).
+- Not established: the key commitment's rank condition (Lemma K) is checked numerically at `kappa <= 7`, not at the real `kappa >= 10`, and its failure probability `epsilon_K` is not bounded; that the OOD minor's polynomial (Lemma L) is nonzero is checked numerically only; section 4.9's simulator is written at the level of lemmas and hybrids, not proved in full or formalized; the soundness accounting of section 4.8 is written out but not formalized.
+- Costs: with the 12 bits removed (section 4.11), the zk prover's extra time is the second commitment, the record and the outer proof. After section 4.12 (mean of five runs, 16 cores, loaded machine), against `3193114e28`:
+
+  | workload | plain | zk at `3193114e28` | zk now |
+  | --- | --- | --- | --- |
+  | TzEL transfer (9410 cycles), rate 1 | 179472 B, 0.12 s, 7.0 ms | 317830 B, 0.18 s, 17.9 ms | 322476 B, 0.20 s, 17.3 ms |
+  | same, rate 2 | 129056 B, 0.13 s, 6.1 ms | 225164 B, 0.17 s, 11.0 ms | 229875 B, 0.21 s, 11.4 ms |
+  | Fibonacci `n = 10^6`, rate 1 (one run) | 249.3 KiB, 1.07 s, 7.7 ms | 382.4 KiB, 1.43 s, 18.7 ms | 388.0 KiB, 1.44 s, 17.7 ms |
+
+  The fix adds about 5 KB (1.5%) to a zk proof: the hidden level-0 messages bring their auxiliary values and record rows, and level 0 opens up to two more queries.
 
 ## References
 
