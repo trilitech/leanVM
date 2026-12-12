@@ -312,13 +312,21 @@ pub(crate) fn levels(log_n: usize, log_inv_rate: usize) -> Vec<WhirLevelConfig> 
         .unwrap_or_else(|| panic!("rate {log_inv_rate}, log_n {log_n}: no config clears {SECURITY_BITS} bits"))
 }
 
-/// The zk-mode levels of a shape (`doc/zk-mode.md`, "Soundness"): level 0's lanes padded by `q_0 + 2` coefficients,
+/// The zk-mode levels of a shape (`doc/zk-mode.md`, "Soundness"): level 0's lanes padded by `q_0 + 2` coefficients
+/// times a multiplier of degree `2^kappa + ZK_PADDING_DEGREE`, so analysed at `ZK_PADDING_DEGREE` more,
 /// `q_0` its own query count at that degree, the least fixed point from no padding up. `None` when the padded code
 /// clears the target at no threshold: the zk layout then takes a larger stack.
 pub(crate) fn zk_levels(log_n: usize, log_inv_rate: usize) -> Option<Vec<WhirLevelConfig>> {
     let mut padding = 0;
     loop {
-        let levels = derive_with(log_n, log_inv_rate, padding, PRODUCTION_GRINDING)?;
+        // The padding's multiplier reaches `ZK_PADDING_DEGREE` past `What_kappa`'s degree.
+        // Level 0's `padding` field is that degree, the lane's own padding plus the multiplier's excess.
+        let levels = derive_with(
+            log_n,
+            log_inv_rate,
+            padding + verifier::ZK_PADDING_DEGREE,
+            PRODUCTION_GRINDING,
+        )?;
         if levels[0].queries + verifier::ZK_PADDING_EXTRA == padding {
             return Some(levels);
         }

@@ -41,7 +41,9 @@ pub use whir::{
 pub use bus::{N_TREES as N_BUS_TREES, bus_grinding_bits};
 pub use hash::Digest;
 pub use multilinear::stack_offsets;
-pub use whir::{Subspace, WhirConfig, derive_config, derive_zk_config, subspace_roots};
+pub use whir::{
+    Subspace, WhirConfig, ZK_PADDING_DEGREE, derive_config, derive_zk_config, subspace_roots, zk_padding_factor,
+};
 
 use bus::{ColumnClaim, N_TREES, table_sumcheck, verify_bus_balance};
 use field::powers;
@@ -213,7 +215,8 @@ pub(crate) fn verify_stacked_opening<V: Value>(
 
 /// A zk-mode commitment and its opening on their own, for the prover's tests: the root and the OOD sample of the zk
 /// stack `stack`, then the opening of point claims on aligned slices, `(offset, point)` each, of public values
-/// `values`. The transcript is seeded with zero words.
+/// `values`. The transcript is seeded with zero words. A stack's opening (`ring_map`) draws the ring switch's map
+/// challenges after its grind; the key commitment's draws none.
 #[doc(hidden)]
 pub fn verify_zk_point_opening(
     proof: &[u8],
@@ -221,14 +224,16 @@ pub fn verify_zk_point_opening(
     log_inv_rate: usize,
     claims: &[(u64, Vec<E>)],
     values: &[E],
+    ring_map: bool,
 ) -> Result<(), VerifierError> {
     let mut transcript = Transcript::new(proof, Digest([0; 32]), Digest([0; 32]), true);
     let halves = transcript.next_scalars(2)?;
     let root = Digest::from_halves(halves[0], halves[1]);
     let ood = read_ood(&mut transcript, stack.stack_log, OOD_GRINDING_BITS)?;
-    transcript.grind_check(BATCH_GRINDING_BITS)?;
-    // The ring switch's map challenges, which the prover draws whether or not it has ring claims.
-    transcript.samples(2 * ring_switch::RING_MAP_WIDTH);
+    if ring_map {
+        transcript.grind_check(BATCH_GRINDING_BITS)?;
+        transcript.samples(2 * ring_switch::RING_MAP_WIDTH);
+    }
     let mut stack_claims: Vec<StackClaim> = claims
         .iter()
         .zip(values)
