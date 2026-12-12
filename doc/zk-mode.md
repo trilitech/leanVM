@@ -164,6 +164,8 @@ Stage 1 does not hide the six lane-fold messages: in (B') they travel under pads
 
 `leanvm-bench --prover stable fibonacci --n <N> --log-inv-rate <r> --zk-seed <64 hex digits> --proof-out <file>` writes the zk proof of the Fibonacci statement of `N` steps made from that seed. The same seed gives the same bytes at any thread count: the prover draws every word before its parallel work.
 
+Any program: `leanvm-bench --prover stable --log-inv-rate <r> prove <source.py> [--replace NAME=VALUE] [--witness-file <file>] [--zk-seed <hex>] --out-dir <dir>` proves the statement of the source's `# public_input:` and `# witness` annotations (the test suite's, `crates/zkdsl_compiler/tests/suite/py_source.rs`), checks the proof, and writes `bytecode.bin`, `public_input.bin` and `proof.bin` as `formal/lean_vm/scripts/export-rust.sh` does.
+
 ## 4. The remaining stages
 
 - **Stage 2, pads.** `ProverState` and `Transcript` take the keys and a hidden section: from the bus to the lane fold's last challenge, every `E` scalar is sent padded. The opening then sends its running claim in the clear. Not useful alone: the verifier cannot check padded values without stage 3.
