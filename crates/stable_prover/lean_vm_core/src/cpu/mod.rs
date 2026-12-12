@@ -137,7 +137,8 @@ pub fn prove(
 
 /// [`prove`] in zk mode (`doc/zk-mode.md`): the zk-mode Fiat-Shamir IV, a hiding commitment, every scalar from the bus
 /// to the Keccak reduction under a one-time pad, and the outer proof of the verifier's checks on the padded values,
-/// every random value drawn from `rng`. [`verify_zk`] checks it. A seed is for one proof only.
+/// every random value drawn from `rng`. [`verify_zk`] checks it. A seed is for one proof only: the default source is
+/// [`os_zk_stream`], seeded by the operating system.
 #[tracing::instrument(name = "Prove", skip_all, fields(log_inv_rate, zk = true))]
 pub fn prove_zk(
     program: &Program,
@@ -152,6 +153,17 @@ pub fn prove_zk(
     let exec =
         crate::stage!("Execute program", || execute(program, witness, public_input)).map_err(ProveError::Execution)?;
     prove_execution(program, exec, public_input, log_inv_rate, Some(rng))
+}
+
+/// A zk-mode prover's default randomness: the [`verifier::zk::ZkStream`] of a fresh seed from the operating system,
+/// for one proof. Tests and test vectors pass a [`verifier::zk::ZkStream`] of an explicit seed instead.
+pub fn os_zk_stream() -> verifier::zk::ZkStream {
+    use rand::TryRngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut seed)
+        .expect("the operating system's randomness");
+    verifier::zk::ZkStream::new(seed)
 }
 
 /// [`prove`], from the program's run, in zk mode when given its randomness.

@@ -2,7 +2,7 @@
 //! from another with the same public input.
 
 use isa::Program;
-use lean_vm_core::cpu::{prove, prove_zk, public_input_bytes, verify, verify_zk};
+use lean_vm_core::cpu::{os_zk_stream, prove, prove_zk, public_input_bytes, verify, verify_zk};
 use primitives::field::F128;
 use std::collections::BTreeMap;
 use verifier::zk::ZkStream;
@@ -93,6 +93,23 @@ fn zk_proofs_verify_only_in_their_mode() {
     let mut other = public_input;
     other[1] += F128::ONE;
     assert!(verify_zk(&program, &other, &proof).is_err(), "another statement");
+}
+
+/// The default randomness, a seed from the operating system per stream: its proofs verify, and two differ.
+#[test]
+fn os_seeded_zk_proofs_verify_and_differ() {
+    let program = program();
+    let (secret, _) = two_witnesses();
+    let (witness, public_input) = witness(secret);
+    let prove = || {
+        prove_zk(&program, &witness, public_input, RATE, &mut os_zk_stream())
+            .unwrap()
+            .0
+    };
+    let (first, second) = (prove(), prove());
+    assert!(verify_zk(&program, &public_input, &first).is_ok());
+    assert!(verify_zk(&program, &public_input, &second).is_ok());
+    assert_ne!(first, second);
 }
 
 /// A zk proof is a function of its witness and seed: one seed gives one proof, another seed another proof of the same

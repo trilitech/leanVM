@@ -283,6 +283,10 @@ pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u
 
 /// [`verify_execution`] for a zk-mode proof (`doc/zk-mode.md`): its own Fiat-Shamir IV, the zk stack, and the padded
 /// level 0. A plain proof fails here, and a zk-mode proof fails [`verify_execution`].
+///
+/// The [`Summary`]'s `read` holds the scalars as sent, the hidden ones under their keys, and its bytecode point is a
+/// plain proof's deferred claim only for a plain proof: a zk-mode summary must not feed an aggregation, which defers
+/// no zk-mode claim.
 pub fn verify_execution_zk(
     bytecode: &Bytecode,
     public_input: &[u8; 32],
