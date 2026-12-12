@@ -378,3 +378,219 @@ fn the_stack_opening_as_first_built_leaks() {
         assert!(model.leak(&mut rng) > 0, "{d} data lanes");
     }
 }
+
+/// A stack vector's level 0, in the fold's lane-interleaved layout: the six rounds' tables, then the folded lane.
+fn level0(f: Vec<F128>, w: &[F128], challenges: &[FoldChallenges]) -> (Vec<F128>, Vec<F128>) {
+    let mut dense = Dense {
+        f,
+        w: w.to_vec(),
+        stride: LANES,
+    };
+    let mut tables = Vec::new();
+    for ch in challenges {
+        tables.extend(dense.table());
+        dense.fold(ch);
+    }
+    (tables, dense.f)
+}
+
+/// A basis of the combinations of `columns` that vanish.
+fn nullspace(columns: &[Vec<F64>]) -> Vec<Vec<F64>> {
+    let n = columns.len();
+    let width = columns.first().map_or(0, Vec::len);
+    let mut rows: Vec<(Vec<F64>, Vec<F64>)> = (columns.iter().enumerate())
+        .map(|(j, c)| {
+            let mut e = vec![F64::ZERO; n];
+            e[j] = F64::ONE;
+            (c.clone(), e)
+        })
+        .collect();
+    let mut rank = 0;
+    for col in 0..width {
+        let Some(pivot) = (rank..n).find(|&r| rows[r].0[col] != F64::ZERO) else {
+            continue;
+        };
+        rows.swap(rank, pivot);
+        let inv = rows[rank].0[col].inv();
+        let (pv, pe) = rows[rank].clone();
+        for (r, (v, e)) in rows.iter_mut().enumerate() {
+            if r != rank && v[col] != F64::ZERO {
+                let factor = v[col] * inv;
+                for (o, &x) in v.iter_mut().zip(&pv) {
+                    *o += factor * x;
+                }
+                for (o, &x) in e.iter_mut().zip(&pe) {
+                    *o += factor * x;
+                }
+            }
+        }
+        rank += 1;
+    }
+    rows.split_off(rank).into_iter().map(|(_, e)| e).collect()
+}
+
+/// The key opening at a real size, on the kernel of its folded lane: what the tables, `mu` and the OOD answer show
+/// of the lanes' words of coefficient below `t` that the folded lane does not. Returns the rank of the uniform
+/// lanes' map onto the folded lane (at coefficients below `t`), the `K`-rank of (tables, `mu`, OOD) on the uniform
+/// lanes' kernel, and the same on the kernel of every committed lane with the claims' values zero.
+fn key_kernel_ranks(kappa: usize, t: usize, powers: bool, rng: &mut StdRng) -> (usize, usize, usize) {
+    let mut e = || F128::from_limbs([rng.random(), rng.random()]);
+    let lane = 1usize << kappa;
+    let words = lane * LANES;
+    let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
+        .map(|_| FoldChallenges { alpha: e(), beta: e() })
+        .collect();
+    let eq_z0 = eq_table(&(0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect::<Vec<_>>());
+    let eq_p = eq_table(&(0..kappa + 2).map(|_| e()).collect::<Vec<_>>());
+    let data = |i: usize| verifier::zk::KEY_DATA_LANES.contains(&(i / lane));
+    let claims: Vec<Vec<F128>> = (0..2)
+        .map(|_| (0..words).map(|i| if data(i) { e() } else { F128::ZERO }).collect())
+        .collect();
+    // The batching: the row, mask, OOD and group claims, by powers of one challenge or independently.
+    let lambda: Vec<F128> = if powers {
+        let l = e();
+        vec![F128::ONE, l, l * l, l * l * l]
+    } else {
+        (0..4).map(|_| e()).collect()
+    };
+    let weight: Vec<F128> = (0..words)
+        .map(|i| {
+            let group = if i < 4 * lane { eq_p[i] } else { F128::ZERO };
+            lambda[0] * claims[0][i] + lambda[1] * claims[1][i] + lambda[2] * eq_z0[i] + lambda[3] * group
+        })
+        .collect();
+    let interleave =
+        |v: &dyn Fn(usize) -> F128| -> Vec<F128> { (0..words).map(|j| v(j % LANES * lane + j / LANES)).collect() };
+    let w = interleave(&|i| weight[i]);
+    let limbs = |v: &[F128]| v.iter().flat_map(|v| v.to_limbs().map(F64)).collect::<Vec<F64>>();
+
+    let folded = |lanes: &[usize]| folded_columns(lanes, t, &challenges);
+    // (tables, mu, OOD) and the claims' values of a combination of those words.
+    let shown = |lanes: &[usize], k: &[F64]| -> (Vec<F64>, Vec<F64>) {
+        let mut f = vec![F128::ZERO; words];
+        for (n, &x) in k.iter().enumerate() {
+            let (u, c) = (lanes[n / t], n % t);
+            f[c * LANES + u] = F128::from(x);
+        }
+        let stack = |i: usize| f[i % lane * LANES + i / lane];
+        let (tables, p) = level0(f.clone(), &w, &challenges);
+        assert!(p.iter().all(|&v| v == F128::ZERO), "a kernel vector");
+        let dot = |v: &[F128], n: usize| (0..n).map(|i| v[i] * stack(i)).fold(F128::ZERO, |a, b| a + b);
+        let mut out = tables;
+        out.push(dot(&eq_p, 4 * lane));
+        out.push(dot(&eq_z0, words));
+        (limbs(&out), limbs(&[dot(&claims[0], words), dot(&claims[1], words)]))
+    };
+
+    let uniform = [0usize, 1, 2, 3, verifier::zk::KEY_LAST_LANE];
+    let columns = folded(&uniform);
+    let base = rank(columns.clone());
+    let random: Vec<Vec<F64>> = nullspace(&columns).iter().map(|k| shown(&uniform, k).0).collect();
+    // The last three rounds see lanes past 7 alone, zero: their tables vanish on the kernel.
+    assert!(random.iter().all(|v| v[24..48].iter().all(|&x| x == F64::ZERO)));
+    let committed: Vec<usize> = (0..=verifier::zk::KEY_LAST_LANE).collect();
+    let both: Vec<(Vec<F64>, Vec<F64>)> = nullspace(&folded(&committed))
+        .iter()
+        .map(|k| shown(&committed, k))
+        .collect();
+    let with_claims = rank(both.iter().map(|(s, c)| [s.clone(), c.clone()].concat()).collect());
+    let claims_only = rank(both.iter().map(|(_, c)| c.clone()).collect());
+    (base, rank(random), with_claims - claims_only)
+}
+
+/// The key opening at real sizes (`doc/zk-mode.md`, section 3.7, Lemma K): the uniform lanes' words below
+/// coefficient `t = 32` map onto every folded lane the layout admits (`2t + 5` words: degree `t + 5`, divisible by
+/// the last three rounds' factors, its top coefficient in `K prod beta`), and on the kernel of that map the tables,
+/// `mu` and the OOD answer reach rank 26, the most any kernel vector allows: on it the first three rounds leave lane
+/// 0 alone, zero, so the last three rounds' tables vanish (24 words), and the claim after round 3 is zero (2 words).
+/// The keys' words show no more: the leak is nothing.
+#[test]
+fn the_key_opening_hides_the_keys_at_real_sizes() {
+    let mut rng = StdRng::seed_from_u64(0xA11);
+    for kappa in [10usize, 12] {
+        for powers in [true, false] {
+            let (base, random, both) = key_kernel_ranks(kappa, 32, powers, &mut rng);
+            eprintln!("kappa {kappa} powers {powers}: base {base}, uniform {random}, with keys {both}");
+            assert_eq!(base, 2 * 32 + 5);
+            assert_eq!(random, 26);
+            assert_eq!(both, random);
+        }
+    }
+}
+
+/// The folded lane of each word `(u, c)` of `lanes`, `c < t`, by itself, as `K` words.
+fn folded_columns(lanes: &[usize], t: usize, challenges: &[FoldChallenges]) -> Vec<Vec<F64>> {
+    let mut columns = Vec::new();
+    for &u in lanes {
+        for c in 0..t {
+            let mut f = vec![F128::ZERO; t * LANES];
+            f[c * LANES + u] = F128::ONE;
+            columns.push(
+                level0(f, &[], challenges)
+                    .1
+                    .iter()
+                    .flat_map(|v| v.to_limbs().map(F64))
+                    .collect(),
+            );
+        }
+    }
+    columns
+}
+
+/// Lemma Pad's and Lemma K's base cases (`doc/zk-mode.md`, section 3.7), from which an induction on the degree
+/// gives every size: the paddings' words below coefficient 2 on the key stack's eight lanes fold onto all of the
+/// 9-word target (degree 4 after the common factor of the last three rounds, the top coefficient in
+/// `K beta_1 beta_2 beta_3`), and so do the five uniform lanes' words below coefficient 2 (the same target less the
+/// three key lanes: 9 words of 10). Each is the non-vanishing of a fixed minor, whatever `kappa`.
+#[test]
+fn the_key_stacks_base_cases_hold() {
+    let mut rng = StdRng::seed_from_u64(0xBA5E);
+    for _ in 0..20 {
+        let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
+            .map(|_| FoldChallenges {
+                alpha: F128::from_limbs([rng.random(), rng.random()]),
+                beta: F128::from_limbs([rng.random(), rng.random()]),
+            })
+            .collect();
+        let all: Vec<usize> = (0..=verifier::zk::KEY_LAST_LANE).collect();
+        assert_eq!(rank(folded_columns(&all, 2, &challenges)), 9);
+        let uniform = [0usize, 1, 2, 3, verifier::zk::KEY_LAST_LANE];
+        assert_eq!(rank(folded_columns(&uniform, 2, &challenges)), 9);
+    }
+}
+
+/// Lemma L's OOD term (`doc/zk-mode.md`, section 3.7): a nonzero `s` on the stack's random group with a zero folded
+/// lane exists below coefficient 4, and its copies `What_j s` (the same words moved up by `2^j`, `2 <= j < kappa`)
+/// are in the kernel too, their OOD answers `z_j / (1 + z_j)` times `s`'s. So the OOD answer has `K`-rank 2 on the
+/// kernel unless `s`'s is zero or every ratio lies in `K`, which no random point does.
+#[test]
+fn the_stack_ood_answer_is_masked_on_the_kernel() {
+    let mut rng = StdRng::seed_from_u64(0x00D);
+    let mut e = || F128::from_limbs([rng.random(), rng.random()]);
+    let kappa = 10;
+    let lane = 1usize << kappa;
+    let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
+        .map(|_| FoldChallenges { alpha: e(), beta: e() })
+        .collect();
+    let eq_z0 = eq_table(&(0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect::<Vec<_>>());
+    for g in [0usize, 4, 20, 60] {
+        let group = [g, g + 1, g + 2, g + 3];
+        let kernel = nullspace(&folded_columns(&group, 4, &challenges));
+        assert!(!kernel.is_empty());
+        let s = &kernel[0];
+        let ood = |shift: usize| -> Vec<F64> {
+            let total = (s.iter().enumerate())
+                .map(|(n, &x)| eq_z0[group[n / 4] * lane + n % 4 + shift].mul_base(x))
+                .fold(F128::ZERO, |a, b| a + b);
+            total.to_limbs().map(F64).to_vec()
+        };
+        let answers: Vec<Vec<F64>> = std::iter::once(0).chain((2..kappa).map(|j| 1 << j)).map(ood).collect();
+        assert_eq!(rank(answers), 2, "group at {g}");
+        // The copies are in the kernel: their folded lane is zero.
+        let mut f = vec![F128::ZERO; (4 + (1 << (kappa - 1))) * LANES];
+        for (n, &x) in s.iter().enumerate() {
+            f[(n % 4 + (1 << (kappa - 1))) * LANES + group[n / 4]] = F128::from(x);
+        }
+        assert!(level0(f, &[], &challenges).1.iter().all(|&v| v == F128::ZERO));
+    }
+}
