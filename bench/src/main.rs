@@ -9,6 +9,7 @@ use stable_lean_vm_core::StableProver;
 
 mod benchmark;
 mod fibonacci;
+mod prove_file;
 mod report;
 mod signing;
 
@@ -49,6 +50,27 @@ fn run<P: isa::Prover>(cli: Cli) {
                 "--zk-seed needs --prover stable: only the stable prover has the zk mode"
             );
             fibonacci::run_fibonacci::<P>(n, cli.log_inv_rate, zk_seed, proof_out.as_deref(), plan)
+        }
+        Command::Prove {
+            source,
+            replace,
+            witness_file,
+            zk_seed,
+            out_dir,
+        } => {
+            assert!(
+                P::NAME == <StableProver as isa::Prover>::NAME,
+                "prove needs --prover stable"
+            );
+            let request = prove_file::Request {
+                source,
+                replacements: replace,
+                witness_file,
+                log_inv_rate: cli.log_inv_rate,
+                zk_seed,
+                out_dir,
+            };
+            prove_file::run(&request).unwrap_or_else(|e| panic!("{e}"));
         }
         Command::Sign { xmss, sphincs, json } => signing::run_signing::<P>(xmss, sphincs, cli.threads, json, plan),
     }
@@ -165,6 +187,25 @@ enum Command {
         #[arg(long)]
         proof_out: Option<std::path::PathBuf>,
     },
+    /// Prove a zkDSL program and its statement from its source file (stable prover only), check the proof, and write
+    /// `bytecode.bin`, `public_input.bin` and `proof.bin` as `formal/lean_vm/scripts/export-rust.sh` does. The
+    /// statement is the source's `# public_input:` and `# witness` annotations.
+    Prove {
+        /// The zkDSL source.
+        source: std::path::PathBuf,
+        /// A placeholder's value, `NAME=VALUE`, as `parse_with_replacements` takes it. Repeatable.
+        #[arg(long, value_parser = parse_replacement)]
+        replace: Vec<(String, String)>,
+        /// More `# witness <name>: <elt>, ...` lines, after the source's own.
+        #[arg(long)]
+        witness_file: Option<std::path::PathBuf>,
+        /// Prove in zk mode, the randomness the stream of this 32-byte seed, in hex.
+        #[arg(long, value_parser = parse_seed)]
+        zk_seed: Option<[u8; 32]>,
+        /// The directory the case files are written to.
+        #[arg(long)]
+        out_dir: std::path::PathBuf,
+    },
     /// Generate keys and sign with each on the prover's thread pool, then verify. At least one count must be nonzero.
     Sign {
         /// leanXMSS keys per measured pass.
@@ -177,6 +218,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `NAME=VALUE`.
+fn parse_replacement(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or("a replacement is NAME=VALUE")?;
+    Ok((name.to_string(), value.to_string()))
 }
 
 /// A 32-byte seed from 64 hex digits.
