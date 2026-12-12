@@ -395,6 +395,7 @@ For the formal model, what the fixes after the independent review of `3193114e28
 6. **The draw order** (section 3.2): the key commitment draws lanes 0 to 3, then lane 7, then its paddings and salts; the stack's random group is as before.
 7. **The hiding argument** is section 3.7's Lemmas R and L for the stack and the rank condition (Lemma K) for the key commitment, with section 4.9's hybrids. The rank test `whir_hiding.rs` replaces the `LevelZero` model.
 8. **The default randomness** is `cpu::os_zk_stream` (an OS seed). The stream itself is unchanged.
+9. **The ring switch's target** is computed as `sum_k B_k^(2^k)` by Horner in squarings, `B_k = c_k^(2^-k) sum_i (x^(2^-k))^i s_i` (`ring_switch::ring_target`): the same value, so plain proofs are unchanged, but a recording walk makes 63 product rows there instead of 672 (seven squares per slice, then `sum_p 8p`). The record, the auxiliary values and the outer proof shrink accordingly (about 14 KB of a TzEL transfer's zk proof).
 
 ## 5. Formalization map
 
