@@ -116,7 +116,8 @@ fn whir_zk_query_table_matches_the_search() {
         if let Some(levels) = levels {
             let config = verifier::derive_zk_config(log_n, rate).unwrap();
             assert_eq!(
-                config.padding, levels[0].padding,
+                config.padding + verifier::ZK_PADDING_DEGREE,
+                levels[0].padding,
                 "rate {rate}, log_n {log_n}: level 0's padding"
             );
         }

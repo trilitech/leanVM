@@ -60,13 +60,35 @@ pub struct WhirConfig {
 /// uniform padding coefficients past those its opened symbols fix (`doc/zk-mode.md`, "What stage 1 hides").
 pub const ZK_PADDING_EXTRA: usize = 2;
 
+/// The subspace polynomials whose shifts multiply a zk-mode level 0's paddings besides `What_kappa`'s: `What_1 What_2`,
+/// of degree [`INITIAL_FOLDING_FACTOR`], so that the paddings' share of a folded lane has degree at least
+/// `2^kappa + INITIAL_FOLDING_FACTOR` and no high part can cancel it (`doc/zk-mode.md`, "Commit").
+pub const ZK_PADDING_FACTORS: [usize; 2] = [1, 2];
+
+/// The degree a zk-mode lane's padding adds past `2^kappa` besides its own coefficients: the multiplier's past
+/// `What_kappa`'s.
+pub const ZK_PADDING_DEGREE: usize = INITIAL_FOLDING_FACTOR;
+
+const _: () = assert!((1 << ZK_PADDING_FACTORS[0]) + (1 << ZK_PADDING_FACTORS[1]) == ZK_PADDING_DEGREE);
+
+/// A zk-mode level 0's padding multiplier `M(x) = What_kappa(x + s) What_1(x + s) What_2(x + s)` at a point, from
+/// `What_i(x)` and `What_i(s)` for `i <= kappa`, `s` the first basis element past the domain. Each `What_i` is
+/// F_2-linear, so `What_i(x + s) = What_i(x) + What_i(s)`, nonzero on the domain.
+pub fn zk_padding_factor(what_x: &[K], what_s: &[K]) -> K {
+    let kappa = what_x.len() - 1;
+    [kappa, ZK_PADDING_FACTORS[0], ZK_PADDING_FACTORS[1]]
+        .into_iter()
+        .map(|i| what_x[i] + what_s[i])
+        .fold(K::ONE, |acc, v| acc * v)
+}
+
 /// The zk mode's query counts: level 0 analysed at the padded degree, at the least fixed point of the padding
 /// (`tests/whir_table`'s `whir_zk_query_table_matches_the_search` pins them), `None` where the padded code clears the
 /// target at no threshold.
 #[rustfmt::skip]
 const WHIR_QUERIES_ZK: [[Option<&[usize]>; MAX_STACKED_LOG - MIN_STACKED_LOG + 1]; MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1] = [
-    [None, Some(&[276,58,38]), Some(&[242,57,35]), Some(&[229,56,34]), Some(&[223,55,33,27]), Some(&[220,55,32,25]), Some(&[219,55,32,24]), Some(&[218,55,32,23]), Some(&[218,55,32,23,20]), Some(&[218,55,32,23,19]), Some(&[218,55,32,23,18]), Some(&[218,55,32,23,18]), Some(&[218,55,32,23,18,16]), Some(&[218,55,32,23,18,15]), Some(&[218,55,32,23,18,15])],
-    [Some(&[122,47,35]), Some(&[116,46,32]), Some(&[112,45,31]), Some(&[111,45,29]), Some(&[110,44,29,24]), Some(&[109,44,28,23]), Some(&[109,44,28,22]), Some(&[109,44,28,21]), Some(&[109,44,28,21,18]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17,15]), Some(&[109,44,28,21,17,15]), Some(&[109,44,28,21,17,15])],
+    [None, Some(&[278,58,38]), Some(&[243,57,35]), Some(&[230,56,34]), Some(&[223,55,33,27]), Some(&[220,55,32,25]), Some(&[219,55,32,24]), Some(&[218,55,32,23]), Some(&[218,55,32,23,20]), Some(&[218,55,32,23,19]), Some(&[218,55,32,23,18]), Some(&[218,55,32,23,18]), Some(&[218,55,32,23,18,16]), Some(&[218,55,32,23,18,15]), Some(&[218,55,32,23,18,15])],
+    [Some(&[123,47,35]), Some(&[116,46,32]), Some(&[112,45,31]), Some(&[111,45,29]), Some(&[110,44,29,24]), Some(&[109,44,28,23]), Some(&[109,44,28,22]), Some(&[109,44,28,21]), Some(&[109,44,28,21,18]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17]), Some(&[109,44,28,21,17,15]), Some(&[109,44,28,21,17,15]), Some(&[109,44,28,21,17,15])],
     [Some(&[77,39,30]), Some(&[75,38,28]), Some(&[74,37,27]), Some(&[73,37,26]), Some(&[73,37,25,22]), Some(&[73,37,25,20]), Some(&[73,37,25,20]), Some(&[73,37,25,19]), Some(&[73,37,25,19,17]), Some(&[73,37,25,19,16]), Some(&[73,37,25,19,16]), Some(&[73,37,25,19,16]), Some(&[73,37,25,19,16,15]), Some(&[73,37,25,19,16,14]), Some(&[73,37,25,19,16,15])],
     [Some(&[57,33,27]), Some(&[56,32,25]), Some(&[55,32,24]), Some(&[55,32,23]), Some(&[55,32,23,20]), Some(&[55,32,23,19]), Some(&[55,32,23,18]), Some(&[55,32,23,18]), Some(&[55,32,23,18,16]), Some(&[55,32,23,18,15]), Some(&[55,32,23,18,15]), Some(&[55,32,23,18,15]), Some(&[55,32,23,18,15,14]), Some(&[55,32,23,18,16,14]), Some(&[55,32,23,18,16,14])],
 ];
@@ -403,16 +425,15 @@ pub fn verify_whir(
         let words = transcript.merkle(current_root, block_length, &queries, row_words, leaf_words)?;
         // Each row folds to the folded lane at its point; less the high part, `What_mu(x) sum_j p_(2^mu + j) X_j(x)`,
         // it is the low part's value there, which the column weight reads.
-        // A padded level 0's rows also take off the padding's share, `What_mu(x + s) padfold(x)`, `s` the first basis
-        // element past the domain; `What_mu` is F_2-linear.
-        let what_shift = subspace.at(K(1 << (mu + level_rate)))[mu];
+        // A padded level 0's rows also take off the padding's share, `M(x) padfold(x)`, `M` the padding multiplier.
+        let what_shift = subspace.at(K(1 << (mu + level_rate)));
         let mut batched = E::ZERO;
         for ((&query, row), &query_weight) in queries.iter().zip(words).zip(&query_weights) {
             let x = K(query);
             let what = subspace.at(x);
             let mut correction = novel_eval(&high, &what) * what[mu];
             if !padfold.is_empty() {
-                correction += novel_eval(&padfold, &what) * (what[mu] + what_shift);
+                correction += novel_eval(&padfold, &what) * zk_padding_factor(&what, &what_shift);
             }
             batched += query_weight * (fold_row(lanes_of(&row), x, &rounds) + correction);
         }

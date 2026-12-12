@@ -134,10 +134,11 @@ the first basis element past the level-0 domain `D_0 = {0, ..., 2^(kappa + r) - 
 4. Encode. Lane `u`'s codeword is the plain encoding of its words plus the padding's:
 
    ```text
-   O[u, x] = Enc(f_u)[x] + What_kappa(x + s) * sum_(j < npad) R_u[j] X_j(x),     x in D_0
+   O[u, x] = Enc(f_u)[x] + M(x) * sum_(j < npad) R_u[j] X_j(x),     x in D_0
+   M(X) = What_kappa(X + s) * What_1(X + s) * What_2(X + s)
    ```
 
-   `X_j` the novel basis and `What_kappa` the normalized subspace polynomial (Annex D), which is F_2-linear, so `What_kappa(x + s) = What_kappa(x) + What_kappa(s)`, nonzero on `D_0`. The lane polynomial is `mpoly(f_u) + What_kappa(X + s) mpoly(R_u)`, a codeword of the code of dimension `2^kappa + npad` on `D_0`; its decoding by division by `What_kappa(X + s)` is `f_u`, so the claims are unchanged.
+   `X_j` the novel basis and `What_i` the normalized subspace polynomials (Annex D), each F_2-linear, so `What_i(x + s) = What_i(x) + What_i(s)`, nonzero on `D_0` (`x + s` lies outside the span of the first `i` basis elements). `M` has degree `2^kappa + 6`: its factor `Z(X) = What_1(X + s) What_2(X + s)`, of degree `6 = INITIAL_FOLDING_FACTOR`, is what makes the opening's level-0 check sound (section 3.6, Lemma U). The lane polynomial is `mpoly(f_u) + M(X) mpoly(R_u)`, a codeword of the code of dimension `2^kappa + 6 + npad` on `D_0`; its decoding is `f_u` plus `M` times the padding, unique since `deg M >= 2^kappa`, so the claims are unchanged. (`verifier::zk_padding_factor`.)
 5. Hash the leaves and send the root as in a plain proof, each leaf salted. Leaf `x` is the `4 + 64` words
 
    ```text
@@ -156,11 +157,19 @@ padfold = the paddings R_u (novel-basis polynomials of npad coefficients) folded
           P' = G + (alpha + beta X) F per round, lanes 2m (F) and 2m + 1 (G): npad + 6 scalars of E
 ```
 
-At level 0's queries, the verifier folds each opened row as in a plain proof and adds, besides the high part's correction, `What_kappa(x + s) * padfold(x)`, `padfold` evaluated in the novel basis. Everything else is the plain opening.
+At level 0's queries, the verifier folds each opened row as in a plain proof and adds, besides the high part's correction, `M(x) * padfold(x)`, `padfold` evaluated in the novel basis. Everything else is the plain opening.
 
 ### 3.6 Soundness
 
-Level 0's code is the padded code, of dimension `2^kappa + npad`, so level 0 is analysed at degree `2^kappa - 1 + npad + 6` in every level-0 term (lists, fold rounds, OOD, queries). `crates/verifier/tests/whir_table` derives `WHIR_QUERIES_ZK` with that degree at the fixed point `npad = q_0 + 2`, and pins the table to the derivation. The deeper levels keep their codes and counts. At the least stack and rate 1/2 the padded code clears the target at no threshold, so the table has no entry there and the zk layout takes the next stack. The salts are prover-chosen words inside the leaf, so the Merkle commitment binds them and the rows as it binds a plain row; they do not enter the fold. `padfold` is a prover message: a wrong one makes the corrected word disagree with every codeword of the list it would have to match, as in the spec branch's `sec:pcs-zk`, "Soundness". Completeness: the honest folded oracle at `x` is `P(x) + What_kappa(x + s) padfold(x)`, by linearity of the fold.
+Level 0's code is the padded code, of dimension `2^kappa + 6 + npad`, so level 0 is analysed at degree `2^kappa - 1 + 6 + npad + 6` in every level-0 term (lists, fold rounds, OOD, queries): the multiplier's `6` past `What_kappa` (`ZK_PADDING_DEGREE`), then the fold's six. `crates/verifier/tests/whir_table` derives `WHIR_QUERIES_ZK` with that degree at the fixed point `npad = q_0 + 2`, and pins the table to the derivation. The deeper levels keep their codes and counts. At the least stack and rate 1/2 the padded code clears the target at no threshold, so the table has no entry there and the zk layout takes the next stack. The salts are prover-chosen words inside the leaf, so the Merkle commitment binds them and the rows as it binds a plain row; they do not enter the fold. Completeness: the honest folded oracle at `x` is `P(x) + M(x) padfold(x)`, by linearity of the fold, `M` being common to every lane.
+
+**The level-0 check pins its parts.** After the lane fold the verifier holds, at each opened point `x`, the folded row `Q(x)`, and the prover's claim is that `Q = L + What_kappa H + M PF`, `L` the low part (committed as the next level), `H` the high part and `PF = padfold` (both sent). The check is sound only if `Q` determines the three:
+
+> **Lemma U.** Let `L, H, PF` be polynomials over `E` with `deg L < 2^kappa`, `deg H <= f - 1`, `f = INITIAL_FOLDING_FACTOR = 6`, and let `M = W * Z` with `W = What_kappa(X + s) = What_kappa + c`, `c = What_kappa(s)`, `deg What_kappa = 2^kappa`, and `deg Z = f`. If `L + What_kappa H + M PF = 0` then `L = H = PF = 0`.
+>
+> *Proof.* Suppose `PF != 0`. Rewrite the sum as `What_kappa (H + Z PF) = L + c Z PF`. Since `deg (Z PF) = f + deg PF >= f > deg H`, `H + Z PF != 0` and has degree `f + deg PF`, so the left side has degree `2^kappa + f + deg PF`. The right side has degree at most `max(2^kappa - 1, f + deg PF)`, smaller. Contradiction, so `PF = 0`. Then `What_kappa H = L` with `deg L < 2^kappa`, so `H = 0` and `L = 0`. ∎
+
+So for a fixed folded oracle the triple `(L, H, PF)` is unique, and the prover's choice of `(H, PF)` fixes `L`, hence the running claim. Before this fix `M` was `What_kappa(X + s)` alone (`Z = 1`, degree 0 < f): then `(L + c Delta, H + Delta, PF + Delta)` gives the same oracle for any `Delta` of degree below `f`, and the prover moved the claim at will (`dfac8660b2`'s `a_zk_opening_accepts_a_value_moved_between_its_parts`; the review of `3193114e28`). `a_zk_opening_refuses_a_value_moved_between_its_parts` checks that the move is refused for `Delta = X_0`, a random `Delta` of degree below `f` and one as long as `padfold`, in both openings.
 
 ### 3.7 What stage 1 hides
 
