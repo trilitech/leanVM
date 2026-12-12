@@ -142,7 +142,6 @@ pub struct BusResult<V = E> {
 pub fn verify_bus_balance<V: Value>(
     layout: &Layout,
     transcript: &mut Transcript,
-    extra_grinding_bits: u32,
 ) -> Result<BusResult<V>, VerifierError> {
     let framework_log_rows = framework_log_rows(layout.log_memory, layout.log_bytecode);
     let push_layout = bus_layout(&framework_log_rows, &layout.push);
@@ -151,7 +150,7 @@ pub fn verify_bus_balance<V: Value>(
     // The announced sizes' caps keep the depth far below this.
     require(push_layout.depth < 64, VerifierError::AnnouncedTableSizes)?;
 
-    transcript.grind_check(bus_grinding_bits(push_layout.depth) + extra_grinding_bits)?;
+    transcript.grind_check(bus_grinding_bits(push_layout.depth))?;
     let weights = transcript.samples(1 << BUS_BITS);
     let beta = transcript.sample();
     let (count_root, point, tree_values) = verify_gkr_grand_products::<V>(push_layout.depth, transcript)?;

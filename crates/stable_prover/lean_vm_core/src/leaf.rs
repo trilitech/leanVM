@@ -125,13 +125,12 @@ struct Tree<'a> {
 ///
 /// The proof carries: the [`verifier::bus_grinding_bits`] grind and the fingerprint `(α⃗, β)`; the batched GKR
 /// ([`gkr::prove_products`]); the boundary blocks' fresh column values; the bytecode's share
-/// ([`prove_bytecode_share`]). A zk-mode proof grinds `extra_bits` more before the fingerprint.
+/// ([`prove_bytecode_share`]).
 pub(crate) fn prove_balance(
     blocks: [&[Block]; N_BUS_TREES],
     cols: &[&[F64]],
     stacked_bytecode: &[u64],
     ps: &mut ProverState,
-    extra_bits: u32,
 ) -> BusProof {
     // The columns [`Coord::Public`] names.
     let public: Vec<&[F64]> = cast_slice(stacked_bytecode)
@@ -150,7 +149,7 @@ pub(crate) fn prove_balance(
         "a tuple's coordinates index its slots"
     );
 
-    let bits = verifier::bus_grinding_bits(mu) + extra_bits;
+    let bits = verifier::bus_grinding_bits(mu);
     tracing::info_span!("Bus grind", mu, bits).in_scope(|| ps.grind(bits));
     let alpha = ps.sample_vec(1 << BUS_BITS);
     let beta = ps.sample();

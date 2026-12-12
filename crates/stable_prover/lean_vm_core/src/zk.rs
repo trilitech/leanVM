@@ -95,6 +95,7 @@ pub(crate) fn prove_spartan(ps: &mut ProverState, sides: [Vec<F128>; 3], mask: &
         side
     });
     let (g_c, g) = (mask[0], mask[1..].as_chunks::<2>().0);
+    ps.grind(verifier::grinding_bits(l as u128));
     let tau = ps.sample_vec(l);
     // sum_j tau_j (g_j0 + g_j1): the mask's share of the variables still free.
     let mut suffix = tau

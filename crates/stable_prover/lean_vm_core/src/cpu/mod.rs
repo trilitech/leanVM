@@ -230,23 +230,12 @@ fn prove_execution(
             (vector, committed)
         })
     });
-    let extra_bus_bits = if keys.is_some() {
-        verifier::zk::outer::LIST_GRINDING_BITS
-    } else {
-        0
-    };
 
     let (bus, table_claims) = {
         let l = &w.layout;
         let cols = w.columns();
         let bus = crate::stage!("Prove bus", || {
-            leaf::prove_balance(
-                [&l.push, &l.pull, &l.count],
-                &cols,
-                program.stacked_bytecode(),
-                &mut ps,
-                extra_bus_bits,
-            )
+            leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, program.stacked_bytecode(), &mut ps)
         });
         let table_claims = crate::stage!("Prove constraints", || {
             ps.grind(verifier::grinding_bits(n_xi_powers() as u128 - 1));

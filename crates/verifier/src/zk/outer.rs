@@ -14,10 +14,6 @@ use crate::{
     verify_stacked_opening, walk_core,
 };
 
-/// The bus's fingerprint grinds this many more bits in zk mode: the key commitment is a second list, which squares
-/// the list factor every challenge before the openings faces (`doc/zk-mode.md`, "Soundness").
-pub const LIST_GRINDING_BITS: u32 = 12;
-
 /// The outer proof's dummy operands: two rows `z_0 z_1 = z_2`, `z_3 z_4 = z_5`.
 pub const DUMMIES: usize = 6;
 

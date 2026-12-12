@@ -58,7 +58,7 @@ This is what the earlier `zk` crate did ("zk: the outer proof of a padded transc
 
 Every reduction, the Keccak GKR included, is covered by one generic argument: what the verifier sees of them is uniform pads, and the checks on them are proved inside the outer proof. No reduction and no table changes. The changes are the transcript (pads), the PCS (hiding), a new crate (recorder, Spartan, keys) and the verifier's recording mode. The earlier implementation measured, on leanXMSS-100 (Apple M1 Pro, 16 threads, from its commit message): proving 0.27 s plain against 0.29 s to 0.32 s, proof 296 KiB against 485 KiB, verifying 3.8 ms against 7.5 ms. Its size was about 3,500 lines of Rust and 220 lines of specification.
 
-Rebase surface. The transcript and the PCS changes are local. The recorder is the costly part: upstream's `crates/verifier` computes over the concrete `E`, so recording needs either its arithmetic made generic (every module of the verifier touched, a large rebase surface) or a second, recording walk of the protocol kept in step with the verifier by a test that runs both on every proof. Soundness needs one more change: the key commitment is a second list, so the bus's fingerprint challenges grind 12 more bits in zk mode (`zk:soundness` in the spec branch).
+Rebase surface. The transcript and the PCS changes are local. The recorder is the costly part: upstream's `crates/verifier` computes over the concrete `E`, so recording needs either its arithmetic made generic (every module of the verifier touched, a large rebase surface) or a second, recording walk of the protocol kept in step with the verifier by a test that runs both on every proof. Soundness needs no change to the plain grinds: the key commitment, like the stack, takes an OOD sample before any other challenge, so later challenges face one key vector (section 4.8).
 
 Formalization. The argument is generic: the pads are uniform (one lemma), the hiding opening has an explicit simulator (linear algebra on the padding and the random group, plus programming the permutation on leaves of high min-entropy), Spartan's mask is Libra's (a fixed small sumcheck), and the recorder's correctness is that interpreting the Lean verifier's `Script` over a symbolic arithmetic records exactly its checks (DHRR26, Lemma 4.3). Soundness reuses the existing knowledge-soundness proof with the second list factor.
 
@@ -192,7 +192,7 @@ Stages 2 and 3 implement (B') items 1 and 3 on top of stage 1. The plain protoco
 1. Setup, the stack's commitment and its OOD sample, as in stage 1.
 2. The record's counts: three scalars, `hidden`, `aux` and `rows`, each a `K` element below `2^32` in the low word, the high word zero (section 4.3).
 3. The key commitment: a zk-mode commitment (stage 1, sections 3.3 and 3.4) of the key vector's words (section 4.4), its root and its OOD sample. Its random group, paddings and salts are drawn after the key vector.
-4. The hidden section (section 4.2), whose bus fingerprint grinds `LIST_GRINDING_BITS = 12` bits more than a plain proof's.
+4. The hidden section (section 4.2), its bus grind the plain one.
 5. The stack's opening (section 4.6), with the group claim and the revealed claim.
 6. The bus's bytecode check, recorded (section 4.3).
 7. The auxiliary values, each under its key (section 4.3).
@@ -235,7 +235,7 @@ The key vector is a list of `E` entries:
 
 The system is the record's rows followed by the two dummy rows `(u_1, v_1, w_1)` and `(u_2, v_2, w_2)`, `n = rows + 2` rows on the cube `{0,1}^l`, row `x = sum_i x_i 2^i`, the rows past `n` zero. Write `A(x), B(x), C(x)` for row `x`'s sides, evaluated at the keys, and `A~, B~, C~` their multilinear extensions. Every row holds (`A B = C`), so `F = A~ B~ + C~` vanishes on the cube. The outer proof is a sumcheck of `sum_x eq(tau, x) F(x) = 0` with Libra's mask (`crates/verifier/src/zk/spartan.rs`):
 
-1. the verifier samples `tau` (`l` challenges);
+1. the prover grinds `grinding_bits(l)` bits and the verifier samples `tau` (`l` challenges);
 2. the prover sends `s_g = sum_x eq(tau, x) g(x)`, `g(X) = g_c + sum_j (g_j0 + g_j1 X_j) X_j` the mask of section 4.4; then `alpha` is sampled;
 3. `l` rounds of the eq-factored sumcheck of `F + alpha g` from the claim `alpha s_g`, variable 0 first: each round sends the coefficients 1 and 2 of its quadratic (the constant one is implied by the claim and `tau_i`), grinds `grinding_bits(3)` bits and samples `r_i`;
 4. the prover sends `a = A~(r)`, `b = B~(r)`, `c = C~(r)`, and `gamma` is sampled.
@@ -260,7 +260,32 @@ The row claim, the mask claim and the key stack's OOD claim, in that order, are 
 
 ### 4.8 Soundness
 
-The record is the verifier's checks over the values the keys open: a proof whose keys satisfy every row is one whose unpadded values pass the plain verifier (`the_record_holds_at_the_documented_keys` checks both directions on a proof). The key commitment is bound before the bus's first challenge, so the hidden values are bound when they are sent; the auxiliary values are free witnesses of their rows and may be sent after any challenge. The outer sumcheck errs with probability at most `(2 l + 2) / |E|` (its `l` rounds, `tau` and `gamma`), and a zero `alpha` is its error event. The key commitment is a second list for every challenge between it and the openings, so the bus's fingerprint, the first of those challenges, grinds `LIST_GRINDING_BITS = 12` more bits (spec branch, `zk:soundness`).
+The target is the plain protocol's: round by round, every verifier message's error is at most `2^-SECURITY_BITS = 2^-125` after its grind (`crates/verifier/src/transcript.rs`, `grinding_bits`; the PCS's terms are derived and pinned by `crates/verifier/tests/whir_table`). A zk-mode proof keeps every plain message and adds some. Below, `|E| = 2^128`, `L` a commitment's level-0 Johnson list at its configured agreement (`ell(t_0, d)` in `whir_table/search.rs`), `m` its variables.
+
+**Why the commitments bind to one polynomial before the bus.** A WHIR root binds the prover only to a list of at most `L` polynomials. Upstream's stack takes an OOD sample right after its root: by Lemma `lem:ood` (Annex B), distinct messages of the list take distinct values at `z_0` except with probability `C(L, 2) m / |E|`, which the search holds to `2^-125` after the 15-bit OOD grind. After `z_0` at most one message `g*` of the list matches the OOD answer, and every other member fails the OOD claim, which the opening batches with the others. So every later challenge faces `g*` alone: the plain bus grinds `bus_grinding_bits(mu)` for one polynomial, with no list factor. The key commitment does the same: its OOD sample comes right after its root and before the bus, and its configuration is the zk table's entry at its own `(m_K, r)`, whose search includes that OOD term at the padded degree. After `z_K` at most one key vector `k*` matches. Each hidden value is then the fixed `x_i = sent_i - k*_i` from the moment it is sent.
+
+**The 12 bits are not needed.** The spec branch (`zk:soundness`, on top of its ledger `sec:e2e-ledger`) grinds 12 more bits before the bus because its commitment takes no OOD sample. There, every challenge before the opening is a union over the list `L_0 <= 2^12`, and a second commitment squares the factor. With an OOD sample on both commitments (this branch, and upstream's), every challenge between `z_K` and the openings faces the single pair `(g*, k*)`, with its plain error. Stages 2 and 3 as first committed (`e7ef13baae`, `db3cd2cfa6`) took the spec's 12 bits over without this check. They are removed (section 4.11).
+
+**Every term of a zk-mode proof**, per verifier message:
+
+| message | error | grind |
+| --- | --- | --- |
+| the plain messages: the bus fingerprint and GKR, the table sumcheck, the Keccak reduction, the ring switch | the plain error on `(g*, k*)`'s values | the plain grinds |
+| the stack's OOD point `z_0` | `C(L_0, 2) m / |E|` at the padded degree | 15 bits (zk table) |
+| the key commitment's OOD point `z_K` | `C(L_K, 2) m_K / |E|` at the padded degree | 15 bits (zk table at `(m_K, r)`) |
+| a group claim's point `p` | none: a claim is true or false at any point, and one more claim cannot help the prover | none |
+| each opening's batching `lambda` (the group claim and, on the key stack, the row, mask and OOD claims among the `J <= MAX_STACKED_CLAIMS` claims) | `(J + 1) L / |E|` | 13 bits (zk table) |
+| each opening's fold rounds, OOD points, queries and tail | as the zk table's search | the PCS's grinds |
+| the revealed claim `c_1` | none: the record's row `slope * target + offset = c_1` is an identity, and when it holds `c_1` is the plain verifier's running claim | none |
+| the record | none: its rows hold at `(k*, aux)` exactly when the plain checks pass at the `x_i` (a product row fixes its auxiliary value, an inverse row requires a nonzero value, an equality row is the equality) | none |
+| the outer proof's `tau` | `l / |E|`: `sum_x eq(tau, x) F(x)` is the multilinear extension of `F` on the cube, nonzero when a row fails | `grinding_bits(l)` (new, section 4.11) |
+| `alpha` | `2 / |E|`: a false sum survives `F + alpha g` for one `alpha`, and `alpha = 0` | none |
+| each of the `l` rounds | `3 / |E|` (the eq factor times a quadratic) | `grinding_bits(3) = 0` |
+| `gamma` | `2 / |E|`: three side claims batched | none |
+
+Every entry is at most `2^-125`, and the protocol's round-by-round error is the largest entry, as in the plain protocol. The auxiliary values are sent before `tau`, so they are fixed before any outer challenge. The salts (section 3.4) are prover words inside the leaves and change no term.
+
+**What a unique-decoding key opening would cost.** Not needed, but for comparison: below the unique-decoding radius, agreement above `(1 + rho) n / 2`, the list is one and each query errs with probability `(1 + rho) / 2`. The query term `((1 + rho) / 2)^omega <= 2^-(125 - 17)` then needs `omega = ceil(108 / log2(2 / (1 + rho)))` queries: 261 at rate 1/2, 160 at 1/4, 131 at 1/8 and 119 at 1/16 (a little more at the padded degree). The zk table's level-0 counts are 218 to 276 at rate 1/2, 109 to 122 at 1/4, 73 to 77 at 1/8 and 55 to 57 at 1/16: a unique-decoding key opening would cost about the same at rate 1/2 and 1.4 to 2.1 times the queries at the others, to remove a term that is already zero. So no separate query table is added.
 
 ### 4.9 What a zk-mode proof hides
 
@@ -280,13 +305,22 @@ For the model of stage 1 (`leanVM-zk-formal`), what stages 2 and 3 change in wha
 2. **The revealed claim** `c_1` is sent after level 0's lane-fold rounds and before `padfold`, in every zk-mode opening.
 3. **The lane-fold messages** are masked by the group claim instead of by pads: section 3.7's last item and (B') item 2 had them padded.
 4. **After the stack's OOD answer**, the record's three counts and the key commitment (its root and OOD sample) come before the bus; the key commitment's random group and paddings are drawn after the key vector, so the draw order is section 3.2's.
-5. **The bus grind** is `LIST_GRINDING_BITS = 12` bits longer in zk mode.
+5. **The bus grind** is the plain one (it was 12 bits longer in `e7ef13baae` and `db3cd2cfa6`; section 4.11).
 6. **The stack opening's batched target** is a node: its check against `c_1` is recorded, not made in the clear. The opening's batching and its levels past level 0 are otherwise stage 1's.
 
 7. **Salted level-0 leaves** (section 3.4, steps 3 and 5): the prover draws `4` words per level-0 leaf after the paddings; a leaf hashes `4 + 64` words, the salt between the absent lanes' zeros and the row; an opened level-0 row is sent as `4 + n` words, salt first. This changes stage 1's wire format and draw order: stage-1 vectors made before this change (`12f6a54644`) no longer match.
 8. **The hiding claim** of section 3.7 is restated: (rows, `padfold`) is uniform on the set `S` cut out by the level-0 check, the divisibility by `D` and the top coefficient, given `f^(1)` (not uniform on the whole check set), and the root's simulation rests on the salts (the paddings keep `2n - 16 + deg D` free words jointly after `padfold`, not 256 bits per leaf).
 
 The zk layout (section 3.3), the padded encoding, `padfold` and the zk IV are unchanged.
+
+### 4.11 Changes to stages 2 and 3
+
+For the formal model, what changed after stages 2 and 3 were first committed (`e7ef13baae`, with the salts of `db3cd2cfa6`):
+
+1. **No extra bus grind.** The bus grinds `bus_grinding_bits(mu)`, as in a plain proof. The `+12` bits (`LIST_GRINDING_BITS`) are gone, by section 4.8's derivation.
+2. **A grind before the outer proof's `tau`**: `grinding_bits(l)` bits, `l = log_rows(rows + 2)` (two bits or fewer for `l <= 32`). The nonce sits between the auxiliary values and `tau`.
+
+The wire format is otherwise unchanged, and so is the draw order.
 
 ## 5. Formalization map
 
@@ -306,14 +340,14 @@ What each step of the argument would reuse in `formal/`:
 | the outer proof (4.5) | the sumcheck lemmas (`Protocol/TableSumcheck.lean`'s sumcheck soundness) for soundness; Libra's mask lemma for hiding (new, the mask's `1 + 2l` coefficients against `l + 2` revealed functionals) |
 | the group claim (4.6) | new: the batched weight's restriction to the group is uniform given `lambda`, so the lane-fold messages and `mu` are uniform |
 | the revealed claim (4.6) | the fold round's affine map of the claim (`Statement/Verifier/Whir.lean`), iterated |
-| soundness with the key list (4.8) | the knowledge-soundness proof with the list factor squared before the openings, paid by the 12 grinding bits |
+| soundness (4.8) | the OOD separation lemma (`Protocol/EndToEnd/Front/OodBind.lean`) applied to the key commitment as to the stack, then the plain soundness proof on `(g*, k*)`; the sumcheck lemmas for the outer proof's `tau`, `alpha`, rounds and `gamma` |
 
 ## 6. Status
 
 - Implemented: sections 3 and 4 in the stable prover and `crates/verifier`, behind the zk entry points. The experimental prover, the guest, the Lean verifier and the aggregation are unchanged and accept no zk proof.
 - Tested (`crates/stable_prover/lean_vm_core/tests/verifiers/zk.rs`): zk proofs verify only in their mode; tampered proofs are refused; every sent scalar is bound; the proof is a function of the seed; two witnesses give one shape; the record holds at the keys read off the stream at their documented place and fails with one key changed; the uniformity statistics of section 4.9. The outer proof has a unit test of completeness and of a wrong row (`lean_vm_core::zk`), the recorder one of its rows and pull-back (`verifier::zk::record`). Plain proofs are bit-identical (`bench/tests/identical_proofs`).
-- Not established: the rank condition of section 3.7, item 2, is checked numerically, not bounded in probability; the zero-knowledge argument of section 4.9 is a sketch following the spec branch and DHRR26, not a proof; the soundness accounting of section 4.8 reuses the spec branch's 12-bit list term without rederiving it for this layout. Neither is formalized.
-- Costs: the 12 extra bus grinding bits dominate the zk prover's extra time, and they grow with the stack: the bus grinds `bus_grinding_bits(mu) + 12` bits, 26 at `mu = 17` (a TzEL transfer of two inputs: about 2 s of proving against 0.33 s plain), 30 at `mu = 21` (Fibonacci of 200,000 steps: about a minute against 0.3 s), and more for larger runs. The bits pay for the key commitment's list (section 4.8); a key commitment whose list factor is one (opened in the unique-decoding regime, cheap as the key stack is small) would remove them, which is open. The measurements are in the commit messages.
+- Not established: the rank condition of section 3.7, item 2, is checked numerically, not bounded in probability; the zero-knowledge argument of section 4.9 is a sketch following the spec branch and DHRR26, not a proof; the soundness accounting of section 4.8 is written out but not formalized.
+- Costs: the measurements are in the commit messages. With the 12 bits removed (section 4.11), the zk prover's extra time is the second commitment, the record and the outer proof.
 
 ## References
 
