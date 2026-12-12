@@ -272,6 +272,10 @@ struct GluedClaim {
 /// and its queries, each opened row folded as the lanes were and corrected by the high part. The final level sends
 /// the whole folded lane, checks the queries against it, and closes with a sumcheck over the low part. Level 0
 /// commits the first `lanes` of its lanes, the others zero.
+///
+/// In zk mode (`zk`), level 0's lanes are padded (`doc/zk-mode.md`, "Commit"): right after level 0's fold rounds
+/// the prover sends the paddings folded as the lanes are, and each level-0 row also takes the padding's share off.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_whir(
     transcript: &mut Transcript,
     log_n: usize,
@@ -280,8 +284,13 @@ pub fn verify_whir(
     target: E,
     root: Digest,
     evaluate_basis: &dyn Fn(&[E]) -> E,
+    zk: bool,
 ) -> Result<(), VerifierError> {
-    let config = derive_config(log_n, log_inv_rate)?;
+    let config = if zk {
+        derive_zk_config(log_n, log_inv_rate)?
+    } else {
+        derive_config(log_n, log_inv_rate)?
+    };
     let levels = config.folds.len();
 
     let mut claim = target;
@@ -301,6 +310,13 @@ pub fn verify_whir(
             alphas.push(alpha);
             rounds.push(FoldRound { alpha, beta });
         }
+
+        // The folded padding: its `padding` coefficients, one more per fold round.
+        let padfold = if level == 0 && config.padding > 0 {
+            transcript.next_scalars(config.padding + fold_count)?
+        } else {
+            Vec::new()
+        };
 
         let mu = log_n - alphas.len();
         let final_level = level == levels - 1;
@@ -363,11 +379,17 @@ pub fn verify_whir(
         let words = transcript.merkle(current_root, block_length, &queries, row_words, leaf_words)?;
         // Each row folds to the folded lane at its point; less the high part, `What_mu(x) sum_j p_(2^mu + j) X_j(x)`,
         // it is the low part's value there, which the column weight reads.
+        // A padded level 0's rows also take off the padding's share, `What_mu(x + s) padfold(x)`, `s` the first basis
+        // element past the domain; `What_mu` is F_2-linear.
+        let what_shift = subspace.at(K(1 << (mu + level_rate)))[mu];
         let mut batched = E::ZERO;
         for ((&query, row), &query_weight) in queries.iter().zip(words).zip(&query_weights) {
             let x = K(query);
             let what = subspace.at(x);
-            let correction = novel_eval(&high, &what) * what[mu];
+            let mut correction = novel_eval(&high, &what) * what[mu];
+            if !padfold.is_empty() {
+                correction += novel_eval(&padfold, &what) * (what[mu] + what_shift);
+            }
             batched += query_weight * (fold_row(lanes_of(&row), x, &rounds) + correction);
         }
         // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.

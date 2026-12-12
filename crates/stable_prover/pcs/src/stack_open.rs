@@ -23,6 +23,7 @@ use primitives::transcript::ProverState;
 use crate::ring_switch::{self, RingWeight};
 use crate::whir::{self, ProverData};
 use crate::whir_lanes::LaneRounds;
+use verifier::zk::{RANDOM_GROUP, ZkRandomness, ZkStack};
 use verifier::{BATCH_GRINDING_BITS, INITIAL_FOLDING_FACTOR, MAX_STACKED_CLAIMS, OOD_GRINDING_BITS};
 
 mod basis;
@@ -60,6 +61,9 @@ pub struct Committed {
     log_n: usize,
     log_inv_rate: usize,
     ood: StackClaim,
+    /// A zk-mode commitment's message: the data, the zero lanes and the random group, which [`open`] folds in place of
+    /// its caller's stack.
+    zk_message: Option<Vec<F64>>,
 }
 
 /// Commit to the `2^log_n`-word stack whose lane blocks that carry data are `stack` at rate `2^-log_inv_rate`, send
@@ -80,6 +84,41 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
         log_n,
         log_inv_rate,
         ood: StackClaim { offset: 0, low_point },
+        zk_message: None,
+    }
+}
+
+/// [`commit`] in zk mode (`doc/zk-mode.md`, "Commit"): the stack `zk` lays out, its data lanes `stack` then zero lanes
+/// then the random group, every lane padded, the randomness drawn from `rng` in the note's order: the group's words,
+/// lane by lane, then each committed lane's padding, lane 0 first.
+pub fn commit_zk(
+    ps: &mut ProverState,
+    stack: &[F64],
+    zk: ZkStack,
+    log_inv_rate: usize,
+    rng: &mut dyn ZkRandomness,
+) -> Committed {
+    let log_n = zk.stack_log;
+    let lane = 1usize << (log_n - INITIAL_FOLDING_FACTOR);
+    assert!(stack.len() <= zk.group * lane, "the data fits before the random group");
+    let npad = verifier::derive_zk_config(log_n, log_inv_rate)
+        .unwrap_or_else(|e| panic!("zk whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"))
+        .padding;
+    let mut message = stack.to_vec();
+    message.resize(zk.group * lane, F64::ZERO);
+    message.extend((0..RANDOM_GROUP * lane).map(|_| F64(rng.next_word())));
+    let pads: Vec<F64> = (0..zk.lanes() * npad).map(|_| F64(rng.next_word())).collect();
+    let prover_data = whir::commit_padded(&message, log_n, log_inv_rate, pads);
+    ps.add_root(&prover_data.root());
+    ps.grind(OOD_GRINDING_BITS);
+    let low_point = ps.sample_vec(log_n);
+    ps.add_scalar(tracing::info_span!("OOD").in_scope(|| mle_eval_par(&message, &low_point)));
+    Committed {
+        prover_data,
+        log_n,
+        log_inv_rate,
+        ood: StackClaim { offset: 0, low_point },
+        zk_message: Some(message),
     }
 }
 
@@ -100,9 +139,14 @@ pub fn open(
         log_n,
         log_inv_rate,
         ood,
+        zk_message,
     } = committed;
-    let config = verifier::derive_config(log_n, log_inv_rate)
-        .unwrap_or_else(|e| panic!("whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
+    let config = match zk_message {
+        Some(_) => verifier::derive_zk_config(log_n, log_inv_rate),
+        None => verifier::derive_config(log_n, log_inv_rate),
+    }
+    .unwrap_or_else(|e| panic!("whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
+    let stack = zk_message.unwrap_or(stack);
     let point_claims = [point_claims, &[ood]].concat();
     let qkeccak = 1usize << ring.qkeccak_vars();
     assert!(ring.offset.is_multiple_of(qkeccak), "q_keccak is aligned");

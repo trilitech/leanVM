@@ -146,6 +146,7 @@ fn verify_stacked_opening(
     lanes: usize,
     log_inv_rate: usize,
     claims: &[StackClaim],
+    zk: bool,
 ) -> Result<(), VerifierError> {
     let values: Vec<E> = claims.iter().map(|(_, value)| *value).collect();
     require(claims.len() <= MAX_STACKED_CLAIMS, VerifierError::StackedClaims)?;
@@ -163,6 +164,7 @@ fn verify_stacked_opening(
         target,
         root,
         &evaluate_basis,
+        zk,
     )
 }
 
@@ -192,14 +194,24 @@ pub struct Summary {
 
 /// Verify that `proof` shows an execution of `bytecode` (the stacked bytecode multilinear) on the 256-bit `public_input`.
 pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Result<Summary, VerifierError> {
-    walk(bytecode, public_input, proof, true)
+    walk(bytecode, public_input, proof, true, false)
+}
+
+/// [`verify_execution`] for a zk-mode proof (`doc/zk-mode.md`): its own Fiat-Shamir IV, the zk stack, and the padded
+/// level 0. A plain proof fails here, and a zk-mode proof fails [`verify_execution`].
+pub fn verify_execution_zk(
+    bytecode: &Bytecode,
+    public_input: &[u8; 32],
+    proof: &[u8],
+) -> Result<Summary, VerifierError> {
+    walk(bytecode, public_input, proof, true, true)
 }
 
 /// NOT a verification: the [`Summary`] of `proof`, read out without checking it. An invalid proof is accepted.
 ///
 /// For a prover that reads its guest's witness out of a proof the guest then verifies in full. It walks the same transcript as [`verify_execution`] and leaves out every check: the sumcheck, GKR, constraint, Keccak and WHIR terminal identities, the bus count's nonzero check, the proof of work, the bytecode evaluation and the Merkle roots. It still fails on a proof it cannot walk: announced sizes out of range, or a proof that ends early or has bytes left over.
 pub fn replay_unchecked(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Result<Summary, VerifierError> {
-    walk(bytecode, public_input, proof, false)
+    walk(bytecode, public_input, proof, false, false)
 }
 
 /// Exposed for the Keccak reduction's benchmark and tests: a batch of `2^log_steps` permutations proved alone, a state
@@ -253,7 +265,7 @@ pub fn verify_keccak_batch(
     // The commitment encodes the lanes the states fill, as an execution proof's does.
     let states = (STATE_LANES * shape.segments()) as u64;
     let lanes = layout::committed_lanes(states << log_steps, stack_log);
-    verify_stacked_opening(&mut transcript, root, stack_log, lanes, log_inv_rate, &claims)?;
+    verify_stacked_opening(&mut transcript, root, stack_log, lanes, log_inv_rate, &claims, false)?;
     transcript.finish().map(drop)
 }
 
@@ -282,9 +294,20 @@ fn keccak_claims(transcript: &mut Transcript, out: &[E], input: &[E]) -> [(Vec<E
     ]
 }
 
-fn walk(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8], checked: bool) -> Result<Summary, VerifierError> {
+fn walk(
+    bytecode: &Bytecode,
+    public_input: &[u8; 32],
+    proof: &[u8],
+    checked: bool,
+    zk: bool,
+) -> Result<Summary, VerifierError> {
     let public_input = Digest(*public_input);
-    let mut transcript = Transcript::new(proof, bytecode.fiat_shamir_iv, public_input, checked);
+    let iv = if zk {
+        Digest(zk::zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0))
+    } else {
+        bytecode.fiat_shamir_iv
+    };
+    let mut transcript = Transcript::new(proof, iv, public_input, checked);
 
     // 1] memory log-size, table row counts, and log-inv-rate in WHIR
     let announced = transcript.next_scalars(2 + N_TABLES)?;
@@ -299,7 +322,12 @@ fn walk(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8], checked: boo
         (MIN_LOG_INV_RATE as u64..=MAX_LOG_INV_RATE as u64).contains(&log_inverse_rate),
         VerifierError::PcsInverseRate,
     )?;
-    let layout = build_layout(bytecode, log_memory, &table_rows)?;
+    let mut layout = build_layout(bytecode, log_memory, &table_rows)?;
+    if zk {
+        let stack = zk::zk_stack(layout.stack_log, layout.stack_lanes, log_inverse_rate as usize)
+            .ok_or(VerifierError::CommittedSize)?;
+        (layout.stack_log, layout.stack_lanes) = (stack.stack_log, stack.lanes());
+    }
     require(
         (MIN_STACKED_LOG..=MAX_STACKED_LOG).contains(&layout.stack_log),
         VerifierError::CommittedSize,
@@ -394,6 +422,7 @@ fn walk(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8], checked: boo
         layout.stack_lanes,
         log_inverse_rate as usize,
         &stack_claims,
+        zk,
     )?;
 
     // 8] The bus's bytecode claim, last: a pass over the bytecode.
