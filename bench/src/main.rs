@@ -43,7 +43,13 @@ fn run<P: isa::Prover>(cli: Cli) {
                 plan,
             );
         }
-        Command::Fibonacci { n } => fibonacci::run_fibonacci::<P>(n, cli.log_inv_rate, plan),
+        Command::Fibonacci { n, zk_seed, proof_out } => {
+            assert!(
+                zk_seed.is_none() || P::NAME == <StableProver as isa::Prover>::NAME,
+                "--zk-seed needs --prover stable: only the stable prover has the zk mode"
+            );
+            fibonacci::run_fibonacci::<P>(n, cli.log_inv_rate, zk_seed, proof_out.as_deref(), plan)
+        }
         Command::Sign { xmss, sphincs, json } => signing::run_signing::<P>(xmss, sphincs, cli.threads, json, plan),
     }
 }
@@ -151,6 +157,13 @@ enum Command {
         /// Number of recurrence steps.
         #[arg(long, default_value = "2000000")]
         n: usize,
+        /// Prove in zk mode (`doc/zk-mode.md`, stable prover only), the randomness the stream of this 32-byte seed,
+        /// in hex. The same seed gives the same proof.
+        #[arg(long, value_parser = parse_seed)]
+        zk_seed: Option<[u8; 32]>,
+        /// Write the proof's bytes to this file.
+        #[arg(long)]
+        proof_out: Option<std::path::PathBuf>,
     },
     /// Generate keys and sign with each on the prover's thread pool, then verify. At least one count must be nonzero.
     Sign {
@@ -164,6 +177,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// A 32-byte seed from 64 hex digits.
+fn parse_seed(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err("a seed is 64 hex digits".to_string());
+    }
+    let mut seed = [0u8; 32];
+    for (byte, pair) in seed.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?;
+    }
+    Ok(seed)
 }
 
 fn main() {
