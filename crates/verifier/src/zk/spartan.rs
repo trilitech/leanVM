@@ -13,7 +13,7 @@
 use crate::VerifierError;
 use crate::field::E;
 use crate::multilinear::poly_eval;
-use crate::transcript::Transcript;
+use crate::transcript::{Transcript, grinding_bits};
 
 /// The rows' claim: `sum_x eq(point, x) (A_x + gamma B_x + gamma^2 C_x) . z = value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,10 +51,12 @@ pub fn mask_weight(r: &[E]) -> Vec<E> {
     weight
 }
 
-/// Read the outer proof of a system of `n_rows` rows: `tau`, the mask's sum, `alpha`, the rounds, the final sides and
+/// Read the outer proof of a system of `n_rows` rows: the grind and `tau`, the mask's sum, `alpha`, the rounds, the final sides and
 /// `gamma`. Returns the claims the caller checks against the key commitment.
 pub fn verify(transcript: &mut Transcript, n_rows: usize) -> Result<(RowClaim, MaskClaim), VerifierError> {
     let l = log_rows(n_rows);
+    // `tau`'s error: a nonzero multilinear in it, of total degree `l`, vanishes with probability `l / |E|`.
+    transcript.grind_check(grinding_bits(l as u128))?;
     let tau = transcript.samples(l);
     let mask_sum = transcript.next_scalar()?;
     let alpha = transcript.sample();

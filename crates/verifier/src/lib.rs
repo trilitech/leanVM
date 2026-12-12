@@ -421,18 +421,16 @@ pub(crate) fn walk_core<V: Value>(
     let ood: StackClaim<V> = (ood.0, V::from(ood.1));
 
     // In zk mode, the key commitment (`doc/zk-mode.md`, "The key commitment"), then the hidden section: every scalar
-    // up to the Keccak reduction's slices travels under its key. The key commitment's second list costs the bus's
-    // fingerprint more grinding.
-    let mut extra_grinding_bits = 0;
+    // up to the Keccak reduction's slices travels under its key. Its OOD sample, like the stack's, leaves every later
+    // challenge a single key vector to face (`doc/zk-mode.md`, "Soundness").
     if let Some(section) = zk {
         section.read_commitment(transcript, log_inverse_rate as usize)?;
-        extra_grinding_bits = zk::outer::LIST_GRINDING_BITS;
         transcript.set_hiding(true);
     }
 
     // 3] Bus: one batched GKR over the push, pull and count trees, then the leaf decomposition, which leaves each table
     // a degree-2 claim per tree.
-    let bus = verify_bus_balance::<V>(&layout, transcript, extra_grinding_bits)?;
+    let bus = verify_bus_balance::<V>(&layout, transcript)?;
 
     // 4] One batched (back-loaded) "table sumcheck" over every table, at the bus point, proving the target the
     // trees' leaf claims derive and that constraints vanish. Every table takes a disjoint range of xi powers for its
