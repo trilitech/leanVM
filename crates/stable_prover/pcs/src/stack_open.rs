@@ -92,8 +92,9 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
 }
 
 /// [`commit`] in zk mode (`doc/zk-mode.md`, "Commit"): the stack `zk` lays out, its data lanes `stack` then zero lanes
-/// then the random group, every lane padded, the randomness drawn from `rng` in the note's order: the group's words,
-/// lane by lane, then each committed lane's padding, lane 0 first.
+/// then the random group, every lane padded, every level-0 leaf salted, the randomness drawn from `rng` in the note's
+/// order: the group's words, lane by lane, then each committed lane's padding, lane 0 first, then each leaf's salt,
+/// leaf 0 first.
 pub fn commit_zk(
     ps: &mut ProverState,
     stack: &[F64],
@@ -111,7 +112,11 @@ pub fn commit_zk(
     message.resize(zk.group * lane, F64::ZERO);
     message.extend((0..RANDOM_GROUP * lane).map(|_| F64(rng.next_word())));
     let pads: Vec<F64> = (0..zk.lanes() * npad).map(|_| F64(rng.next_word())).collect();
-    let prover_data = whir::commit_padded(&message, log_n, log_inv_rate, pads);
+    let leaves = 1usize << (log_n - INITIAL_FOLDING_FACTOR + log_inv_rate);
+    let salts: Vec<F64> = (0..leaves * verifier::zk::SALT_WORDS)
+        .map(|_| F64(rng.next_word()))
+        .collect();
+    let prover_data = whir::commit_padded(&message, log_n, log_inv_rate, pads, &salts);
     ps.add_root(&prover_data.root());
     ps.grind(OOD_GRINDING_BITS);
     let low_point = ps.sample_vec(log_n);

@@ -134,8 +134,15 @@ pub(crate) fn commit(message: &[F64], log_n: usize, log_inv_rate: usize) -> Prov
 
 /// [`commit`] with every lane padded (`doc/zk-mode.md`, "Commit"): lane `u`'s codeword at `x` is its plain one plus
 /// `What_kappa(x + s) R_u(x)`, `R_u` the novel-basis polynomial of the `npad` words `pads[u npad..]`, `kappa` the
-/// lane's variables and `s` the first basis element past the domain.
-pub(crate) fn commit_padded(message: &[F64], log_n: usize, log_inv_rate: usize, pads: Vec<F64>) -> ProverData {
+/// lane's variables and `s` the first basis element past the domain. Row `x`'s leaf is salted (`doc/zk-mode.md`, "The
+/// salts"): the row is `salts[SALT_WORDS x..]` then the lanes, behind the absent lanes' zeros.
+pub(crate) fn commit_padded(
+    message: &[F64],
+    log_n: usize,
+    log_inv_rate: usize,
+    pads: Vec<F64>,
+    salts: &[F64],
+) -> ProverData {
     let log_rows = log_n - INITIAL_FOLDING_FACTOR;
     let n_lanes = message.len() >> log_rows;
     assert!(
@@ -189,17 +196,30 @@ pub(crate) fn commit_padded(message: &[F64], log_n: usize, log_inv_rate: usize, 
         }
     });
     drop(padding);
-    let hasher = LeafHasher::new(n_lanes, 1 << INITIAL_FOLDING_FACTOR);
+    // Each row behind its salt.
+    const SALT: usize = verifier::zk::SALT_WORDS;
+    assert_eq!(salts.len(), SALT << log_domain, "a salt per leaf");
+    let row_words = SALT + n_lanes;
+    let mut salted = vec![F64::ZERO; row_words << log_domain];
+    parallel::chunks_mut(&mut salted, CHUNK * row_words, |i, rows| {
+        for (r, row) in rows.chunks_exact_mut(row_words).enumerate() {
+            let q = i * CHUNK + r;
+            row[..SALT].copy_from_slice(&salts[q * SALT..][..SALT]);
+            row[SALT..].copy_from_slice(&codeword[q * n_lanes..][..n_lanes]);
+        }
+    });
+    drop(codeword);
+    let hasher = LeafHasher::new(row_words, SALT + (1 << INITIAL_FOLDING_FACTOR));
     let mut leaves = parallel::filled(1 << log_domain, [0u8; OUT_LEN]);
     tracing::info_span!("Leaves").in_scope(|| {
         parallel::chunks_mut(&mut leaves, CHUNK, |i, out| {
-            hasher.hash(&codeword[i * CHUNK * n_lanes..][..out.len() * n_lanes], out)
+            hasher.hash(&salted[i * CHUNK * row_words..][..out.len() * row_words], out)
         })
     });
     let tree = tracing::info_span!("Merkle").in_scope(|| MerkleTree::from_leaves(leaves));
     ProverData {
-        codeword,
-        row_words: n_lanes,
+        codeword: salted,
+        row_words,
         tree,
         pads,
     }
@@ -532,9 +552,12 @@ mod tests {
             let message: Vec<F64> = (0..n_lanes << kappa).map(|_| rng.random()).collect();
             let pads: Vec<F64> = (0..n_lanes * npad).map(|_| rng.random()).collect();
             let plain = super::commit(&message, log_n, log_inv_rate);
-            let padded = commit_padded(&message, log_n, log_inv_rate, pads.clone());
-            let subspace = Subspace::new(kappa);
             let log_domain = kappa + log_inv_rate;
+            let salts: Vec<F64> = (0..verifier::zk::SALT_WORDS << log_domain)
+                .map(|_| rng.random())
+                .collect();
+            let padded = commit_padded(&message, log_n, log_inv_rate, pads.clone(), &salts);
+            let subspace = Subspace::new(kappa);
             for q in (0..12).map(|_| rng.random_range(0..1usize << log_domain)) {
                 let what = novel_basis_at(&subspace, q);
                 let factor = pad_factor(&subspace, kappa, log_domain, q);
@@ -543,8 +566,17 @@ mod tests {
                     let pad = &pads[(n_lanes - 1 - t) * npad..][..npad];
                     let pad: Vec<F128> = pad.iter().map(|&w| F128::from(w)).collect();
                     let want = F128::from(plain.row(q)[t]) + novel_sum_at(&pad, &what).mul_base(factor);
-                    assert_eq!(F128::from(padded.row(q)[t]), want, "log_n {log_n}, row {q}, lane {t}");
+                    let salt = verifier::zk::SALT_WORDS;
+                    assert_eq!(
+                        F128::from(padded.row(q)[salt + t]),
+                        want,
+                        "log_n {log_n}, row {q}, lane {t}"
+                    );
                 }
+                assert_eq!(
+                    padded.row(q)[..verifier::zk::SALT_WORDS],
+                    salts[verifier::zk::SALT_WORDS * q..][..verifier::zk::SALT_WORDS]
+                );
             }
         }
     }

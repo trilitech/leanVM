@@ -337,12 +337,24 @@ pub fn verify_whir(
         // Level 0 committed the K witness, one leaf word per lane; every deeper
         // level a folded E one, two words per lane.
         // A level-0 leaf is its row behind the zero words of the lanes the commitment leaves out.
-        let leaf_words = if level == 0 { 1 << fold_count } else { 2 << fold_count };
-        let row_words = if level == 0 { lanes } else { leaf_words };
-        // The opened rows' lanes in eq_kernel order: level 0's leaf image reversed.
+        // A zk-mode level-0 row is its salt, then the lanes (`doc/zk-mode.md`, "The salts").
+        let salt = if zk && level == 0 { crate::zk::SALT_WORDS } else { 0 };
+        let leaf_words = if level == 0 {
+            salt + (1 << fold_count)
+        } else {
+            2 << fold_count
+        };
+        let row_words = if level == 0 { salt + lanes } else { leaf_words };
+        // The opened rows' lanes in eq_kernel order: level 0's lanes reversed, the absent lanes' zeros after them.
         let lanes_of = |row: &[K]| -> Vec<E> {
             if level == 0 {
-                row.iter().rev().map(|&word| E::from(word)).collect()
+                let mut values: Vec<E> = row[row.len() - lanes..]
+                    .iter()
+                    .rev()
+                    .map(|&word| E::from(word))
+                    .collect();
+                values.resize(1 << fold_count, E::ZERO);
+                values
             } else {
                 ext_row(row)
             }

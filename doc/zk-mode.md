@@ -33,7 +33,7 @@ Every design below is opt-in and leaves a plain proof bit-identical to upstream'
 
 The changes, by leakage kind:
 
-1. Hiding commitment and opening: each committed lane padded past its degree by random coefficients (enough to cover level 0's queries), a group of uniform lanes that makes `f^(1)` uniform, and a mask that hides the lane-fold messages. Salted Merkle leaves are not needed once each leaf carries uniform padding symbols, and they would not help with the opened leaves: those reveal codeword symbols, salted or not.
+1. Hiding commitment and opening: each committed lane padded past its degree by random coefficients (enough to cover level 0's queries), a group of uniform lanes that makes `f^(1)` uniform, and a mask that hides the lane-fold messages. Salted Merkle leaves are needed for the root: once `padfold` and the opened rows are sent, the paddings leave too few free words to hide the unopened leaves (section 3.7). Salts do not help with the opened leaves, which reveal codeword symbols salted or not; the paddings hide those.
 2. Libra-style masked rounds: for every sumcheck and every GKR layer, a committed masking polynomial `g` (a sum of univariates of the summand's degree, stored in the stack as two `K` limbs per `E` coefficient), its sum sent, a challenge `rho`, the rounds run on `f + rho g`, and `g(r)` added to the opening as one more claim.
 3. Masked final evaluations. Libra randomizes each witness polynomial by `Z(x) delta(x)` with `Z` vanishing on the hypercube, which leaves the multilinear world: the PCS commits only multilinears. Inside the multilinear world, a column's evaluation at `rho` is masked only by random rows in that column. Random rows violate the constraints and unbalance the bus, so every table's constraints and bus forms must take a selector that switches them off on the random rows: the table sumcheck's degree goes from 3 to 4 per variable, the leaf decomposition and the padding term change, and so does the verifier's layout. The GKR's intermediate layer values are products of leaves, so random rows do not mask them linearly. They need per-layer randomizers, as Libra's GKR does, which again leave the multilinear world, or an argument for nonlinear masking that upstream's research notes (branch `zk`, `misc/zk_structured_padding.tex`) reach only under per-circuit certifications.
 4. Fixed public table heights: the shape stays in the proof and is public; a program with private advice must run at a shape that does not depend on it.
@@ -96,9 +96,9 @@ iv_zk = Keccak-256(ZK_TAG || iv),   ZK_TAG = "leanvm-zk-v1"
 
 The prover takes one source of randomness, the trait `verifier::zk::ZkRandomness`, a stream of uniform 64-bit words. Every value it draws is one word, a `K` element, and the prover draws them on one thread, before any parallel work, in this order:
 
-1. the stack's random group and paddings (section 3.4, steps 1 and 2);
+1. the stack's random group, paddings and salts (section 3.4, steps 1 to 3);
 2. the key vector (section 4.4): for each of the two dummy rows, `u` then `v` (`w = u v` is not drawn), then the outer mask's `1 + 2l` coefficients, then one key per hidden scalar, then one per auxiliary value; every entry is two words, the low limb first;
-3. the key commitment's random group and paddings (section 3.4, steps 1 and 2, on the key stack).
+3. the key commitment's random group, paddings and salts (section 3.4, steps 1 to 3, on the key stack).
 
 No other value of the proof is random. The provided source is `ZkStream`, a counter-mode Keccak stream, so that the Lean model draws the same words from the same seed:
 
@@ -130,15 +130,22 @@ the first basis element past the level-0 domain `D_0 = {0, ..., 2^(kappa + r) - 
 
 1. Draw the random group: `4 * 2^kappa` words, lane `g(m)` first, each lane's words in stack order.
 2. Draw the paddings: for each committed lane `u = 0, ..., n - 1` in order, `npad` words `R_u[0..npad]`.
-3. Encode. Lane `u`'s codeword is the plain encoding of its words plus the padding's:
+3. Draw the salts: for each leaf `x = 0, ..., 2^(kappa + r) - 1` in order, `SALT_WORDS = 4` words `salt_x[0..4]`.
+4. Encode. Lane `u`'s codeword is the plain encoding of its words plus the padding's:
 
    ```text
    O[u, x] = Enc(f_u)[x] + What_kappa(x + s) * sum_(j < npad) R_u[j] X_j(x),     x in D_0
    ```
 
    `X_j` the novel basis and `What_kappa` the normalized subspace polynomial (Annex D), which is F_2-linear, so `What_kappa(x + s) = What_kappa(x) + What_kappa(s)`, nonzero on `D_0`. The lane polynomial is `mpoly(f_u) + What_kappa(X + s) mpoly(R_u)`, a codeword of the code of dimension `2^kappa + npad` on `D_0`; its decoding by division by `What_kappa(X + s)` is `f_u`, so the claims are unchanged.
-4. Hash the leaves and send the root as in a plain proof (a leaf is its row behind the absent lanes' zeros).
-5. The OOD sample as in a plain proof, its answer the zk stack's (data, zeros and group) multilinear at `z_0`.
+5. Hash the leaves and send the root as in a plain proof, each leaf salted. Leaf `x` is the `4 + 64` words
+
+   ```text
+   [0 for the 64 - n absent lanes] [salt_x[0..4]] [O[n - 1, x], ..., O[0, x]]
+   ```
+
+   hashed as a plain leaf of that width (a plain leaf is the same without the salt: its row behind the absent lanes' zeros). An opened level-0 row is sent as its `4 + n` words, salt first; the verifier drops the salt before folding the row.
+6. The OOD sample as in a plain proof, its answer the zk stack's (data, zeros and group) multilinear at `z_0`.
 
 ### 3.5 Open
 
@@ -153,16 +160,20 @@ At level 0's queries, the verifier folds each opened row as in a plain proof and
 
 ### 3.6 Soundness
 
-Level 0's code is the padded code, of dimension `2^kappa + npad`, so level 0 is analysed at degree `2^kappa - 1 + npad + 6` in every level-0 term (lists, fold rounds, OOD, queries). `crates/verifier/tests/whir_table` derives `WHIR_QUERIES_ZK` with that degree at the fixed point `npad = q_0 + 2`, and pins the table to the derivation. The deeper levels keep their codes and counts. At the least stack and rate 1/2 the padded code clears the target at no threshold, so the table has no entry there and the zk layout takes the next stack. `padfold` is a prover message: a wrong one makes the corrected word disagree with every codeword of the list it would have to match, as in the spec branch's `sec:pcs-zk`, "Soundness". Completeness: the honest folded oracle at `x` is `P(x) + What_kappa(x + s) padfold(x)`, by linearity of the fold.
+Level 0's code is the padded code, of dimension `2^kappa + npad`, so level 0 is analysed at degree `2^kappa - 1 + npad + 6` in every level-0 term (lists, fold rounds, OOD, queries). `crates/verifier/tests/whir_table` derives `WHIR_QUERIES_ZK` with that degree at the fixed point `npad = q_0 + 2`, and pins the table to the derivation. The deeper levels keep their codes and counts. At the least stack and rate 1/2 the padded code clears the target at no threshold, so the table has no entry there and the zk layout takes the next stack. The salts are prover-chosen words inside the leaf, so the Merkle commitment binds them and the rows as it binds a plain row; they do not enter the fold. `padfold` is a prover message: a wrong one makes the corrected word disagree with every codeword of the list it would have to match, as in the spec branch's `sec:pcs-zk`, "Soundness". Completeness: the honest folded oracle at `x` is `P(x) + What_kappa(x + s) padfold(x)`, by linearity of the fold.
 
 ### 3.7 What stage 1 hides
 
-Given the claims' values (which stage 1 still sends in the clear), the commitment and the opening after the lane fold are simulatable, as in the spec branch's Theorem `thm:pcs-zk`:
+Fix the statement, the shape and the challenges. Write `x_1, ..., x_q` for level 0's opened points (`q <= q_0 = npad - 2`), `(alpha_k, beta_k)` for the six lane-fold rounds' challenges, and `w_u(X) = prod_(k : u on the F side of round k) (alpha_k + beta_k X)` for lane `u`'s fold weight, so that `padfold = sum_u w_u R_u`. Stage 1's claim is simulation, not uniformity:
 
-- the random group makes `f^(1)` and the high part uniform (its four lanes' fold weights span `E` over `K` except with probability below `2^-120`), and every message after the lane fold is a function of `f^(1)` and the challenges;
-- the group's paddings make `padfold` uniform, and every other lane keeps its whole padding: its opened symbols, at most `q_0 < npad` points, are uniform;
-- every unopened level-0 leaf keeps at least 256 bits of min-entropy, so the root is simulated in the random-permutation model;
-- the OOD answer is uniform, by the group.
+1. **The folded lane.** The random group makes `f^(1)`, the high part and the OOD answer uniform, except when the group's four fold weights fail to span `E` over `K` (probability below `2^-120`). Every message after level 0's lane fold is a function of `f^(1)` and the challenges.
+2. **The opened rows and `padfold`.** Given `f^(1)`, the pair (opened rows, `padfold`) is uniform on the set `S` of pairs that satisfy:
+   - the level-0 check at each `x_i`: the row folded by the rounds, plus `What_kappa(x_i + s) padfold(x_i)`, is `f^(1)`'s encoding at `x_i`;
+   - divisibility: `padfold` is divisible by `D(X)`, the common factor of the committed lanes' weights `w_u` (of degree 3 for `n <= 8`, 2 for `n <= 16`, 1 for `n <= 32`, 0 above);
+   - the top coefficient: `padfold`'s coefficient of degree `npad + 5` lies in `K * prod_k beta_k` (only lane 0 reaches degree 6, and `R_0` has coefficients in `K`).
+
+   `S` depends on the data only through `f^(1)`'s values at the opened points, so two stacks with the same such values give the same distribution. This holds when the paddings' map onto `S` is onto, a rank condition on `(alpha_k, beta_k)` and the opened points. The formal model has checked it numerically (`n = 8, 12, 36`) and found the rank of `(rows, padfold)` short of the whole check set by `7, 5, 5, 3, 3, 1, 1` for `n = 8, 12, 16, 20, 32, 36, 64`, which is the two constraints above. The probability of its failure over the challenges is not bounded yet (section 6).
+3. **The root and the paths.** After the opened rows and `padfold`, the paddings keep only `2n - 16 + deg D` free words jointly over all unopened leaves (7 at `n = 8`), so they cannot hide the unopened leaves. The salts do: each unopened leaf's salt is 256 uniform bits independent of everything else the proof reveals, so in the random-permutation model the simulator sends a uniform root and uniform siblings, and a distinguisher making `Q` permutation queries tells them apart with probability at most about `Q L 2^-256` over the `L` leaves.
 
 Stage 1 alone does not hide the six lane-fold messages. Stage 3 hides them with the group claim instead of pads (section 4.6); this changes stage 1's opening, see section 4.10.
 
@@ -180,7 +191,7 @@ Stages 2 and 3 implement (B') items 1 and 3 on top of stage 1. The plain protoco
 
 1. Setup, the stack's commitment and its OOD sample, as in stage 1.
 2. The record's counts: three scalars, `hidden`, `aux` and `rows`, each a `K` element below `2^32` in the low word, the high word zero (section 4.3).
-3. The key commitment: a zk-mode commitment (stage 1, sections 3.3 and 3.4) of the key vector's words (section 4.4), its root and its OOD sample. Its random group and paddings are drawn after the key vector.
+3. The key commitment: a zk-mode commitment (stage 1, sections 3.3 and 3.4) of the key vector's words (section 4.4), its root and its OOD sample. Its random group, paddings and salts are drawn after the key vector.
 4. The hidden section (section 4.2), whose bus fingerprint grinds `LIST_GRINDING_BITS = 12` bits more than a plain proof's.
 5. The stack's opening (section 4.6), with the group claim and the revealed claim.
 6. The bus's bytecode check, recorded (section 4.3).
@@ -272,7 +283,10 @@ For the model of stage 1 (`leanVM-zk-formal`), what stages 2 and 3 change in wha
 5. **The bus grind** is `LIST_GRINDING_BITS = 12` bits longer in zk mode.
 6. **The stack opening's batched target** is a node: its check against `c_1` is recorded, not made in the clear. The opening's batching and its levels past level 0 are otherwise stage 1's.
 
-The commitment (sections 3.3 and 3.4), `padfold` and the zk IV are unchanged.
+7. **Salted level-0 leaves** (section 3.4, steps 3 and 5): the prover draws `4` words per level-0 leaf after the paddings; a leaf hashes `4 + 64` words, the salt between the absent lanes' zeros and the row; an opened level-0 row is sent as `4 + n` words, salt first. This changes stage 1's wire format and draw order: stage-1 vectors made before this change (`12f6a54644`) no longer match.
+8. **The hiding claim** of section 3.7 is restated: (rows, `padfold`) is uniform on the set `S` cut out by the level-0 check, the divisibility by `D` and the top coefficient, given `f^(1)` (not uniform on the whole check set), and the root's simulation rests on the salts (the paddings keep `2n - 16 + deg D` free words jointly after `padfold`, not 256 bits per leaf).
+
+The zk layout (section 3.3), the padded encoding, `padfold` and the zk IV are unchanged.
 
 ## 5. Formalization map
 
@@ -298,7 +312,7 @@ What each step of the argument would reuse in `formal/`:
 
 - Implemented: sections 3 and 4 in the stable prover and `crates/verifier`, behind the zk entry points. The experimental prover, the guest, the Lean verifier and the aggregation are unchanged and accept no zk proof.
 - Tested (`crates/stable_prover/lean_vm_core/tests/verifiers/zk.rs`): zk proofs verify only in their mode; tampered proofs are refused; every sent scalar is bound; the proof is a function of the seed; two witnesses give one shape; the record holds at the keys read off the stream at their documented place and fails with one key changed; the uniformity statistics of section 4.9. The outer proof has a unit test of completeness and of a wrong row (`lean_vm_core::zk`), the recorder one of its rows and pull-back (`verifier::zk::record`). Plain proofs are bit-identical (`bench/tests/identical_proofs`).
-- Not established: the zero-knowledge argument of section 4.9 is a sketch following the spec branch and DHRR26, not a proof; the soundness accounting of section 4.8 reuses the spec branch's 12-bit list term without rederiving it for this layout. Neither is formalized.
+- Not established: the rank condition of section 3.7, item 2, is checked numerically, not bounded in probability; the zero-knowledge argument of section 4.9 is a sketch following the spec branch and DHRR26, not a proof; the soundness accounting of section 4.8 reuses the spec branch's 12-bit list term without rederiving it for this layout. Neither is formalized.
 - Costs: the 12 extra bus grinding bits dominate the zk prover's extra time, and they grow with the stack: the bus grinds `bus_grinding_bits(mu) + 12` bits, 26 at `mu = 17` (a TzEL transfer, about 3 s of the zk prover's 3.4 s) and 33 at `mu = 24` (Fibonacci of 2,000,000 steps, minutes). A key commitment whose list factor is one (opened in the unique-decoding regime) would remove them; that is open. The measurements are in the commit messages.
 
 ## References
