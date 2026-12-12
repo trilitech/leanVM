@@ -403,11 +403,14 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: impl L
     // `p`: the folded lane `P`, its `2^mu` low coefficients then the high ones; `w`: the weight over the low ones.
     let (mut p, mut w) = level0.finish();
     if !committed.pads.is_empty() {
+        let padfold = tracing::info_span!("Padding fold")
+            .in_scope(|| fold_pads(&committed.pads, config.padding, &lane_challenges));
+        #[cfg(test)]
+        let padfold = forge::apply(&mut p, &w, padfold, &lane_challenges, config.log_inv_rates[0]);
         // A zk-mode opening's target is hidden: its running claim after the lane fold is revealed, `<w, P_low>`
         // (`doc/zk-mode.md`, "The revealed claim").
         ps.add_scalar(dot_par(&p[..w.len()], &w));
-        let _span = tracing::info_span!("Padding fold").entered();
-        ps.add_scalars(&fold_pads(&committed.pads, config.padding, &lane_challenges));
+        ps.add_scalars(&padfold);
     }
     let mut oracle = committed;
     for level in 0..levels {
@@ -466,6 +469,47 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: impl L
     }
 }
 
+/// A forger for the tests: it shifts a zk-mode opening's running claim after the lane fold by moving a polynomial
+/// `Delta` of the high part's degree between the high part, `padfold` and the low part.
+#[cfg(test)]
+pub(crate) mod forge {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static SHIFT: Cell<Option<F128>> = const { Cell::new(None) };
+    }
+
+    /// The next zk-mode opening on this thread proves its batched target plus `epsilon`, the first claim's weight
+    /// being one.
+    pub(crate) fn arm(epsilon: F128) {
+        SHIFT.with(|shift| shift.set(Some(epsilon)));
+    }
+
+    /// `high += Delta`, `padfold += Delta`, `low += What_mu(s) Delta`, `Delta = delta X_0`: every level-0 row still
+    /// folds to the low part at its point, and `<w, low>` moves by `slope * epsilon`.
+    pub(super) fn apply(
+        p: &mut [F128],
+        w: &[F128],
+        mut padfold: Vec<F128>,
+        rounds: &[FoldChallenges],
+        rate: usize,
+    ) -> Vec<F128> {
+        let Some(epsilon) = SHIFT.with(Cell::take) else {
+            return padfold;
+        };
+        let mu = w.len().ilog2() as usize;
+        let slope: F128 = rounds.iter().map(|ch| ch.alpha).product();
+        let shift = verifier::Subspace::new(mu).at(verifier::K(1 << (mu + rate)))[mu];
+        let shift = F128::from(F64(shift.0));
+        let delta = slope * epsilon * (shift * w[0]).inv();
+        p[0] += shift * delta;
+        p[1 << mu] += delta;
+        padfold[0] += delta;
+        padfold
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +553,78 @@ mod tests {
                 assert_eq!(prove(&witness[..used]), prove(&witness), "n_lanes = {n_lanes}");
             }
         }
+    }
+
+    /// A zk-mode opening's level-0 check must pin the high part and `padfold` apart: the review of `3193114e28` found
+    /// that moving a polynomial `Delta` of the high part's degree into both, and `What_mu(s) Delta` into the low part,
+    /// leaves every corrected row unchanged while it moves the running claim, so the opening proves any value.
+    #[test]
+    fn a_zk_opening_accepts_a_value_moved_between_its_parts() {
+        let (log_n, log_inv_rate, data_lanes) = (16usize, 2usize, 5usize);
+        let stack = verifier::zk::zk_stack(log_n, data_lanes, log_inv_rate).unwrap();
+        let lane = 1usize << (stack.stack_log - INITIAL_FOLDING_FACTOR);
+        let mut rng = StdRng::seed_from_u64(0xF09E);
+        let data: Vec<F64> = (0..data_lanes * lane).map(|_| rng.random()).collect();
+        let claims: Vec<StackClaim> = [(0, lane.ilog2() as usize + 1), (2 * lane, lane.ilog2() as usize)]
+            .into_iter()
+            .map(|(offset, vars)| StackClaim {
+                offset,
+                low_point: (0..vars).map(|_| rng.random()).collect(),
+            })
+            .collect();
+        let values: Vec<verifier::E> = claims
+            .iter()
+            .map(|claim| {
+                let value = primitives::multilinear::mle_eval_par(
+                    &data[claim.offset..][..1 << claim.low_point.len()],
+                    &claim.low_point,
+                );
+                let [c0, c1] = value.to_limbs();
+                verifier::E::new(c0, c1)
+            })
+            .collect();
+        let points: Vec<(u64, Vec<verifier::E>)> = claims
+            .iter()
+            .map(|claim| {
+                let point = claim.low_point.iter().map(|v| {
+                    let [c0, c1] = v.to_limbs();
+                    verifier::E::new(c0, c1)
+                });
+                (claim.offset as u64, point.collect())
+            })
+            .collect();
+        let prove = |epsilon: Option<F128>| {
+            let mut ps = ProverState::new([0; 4], [0; 4]);
+            let mut zk_rng = verifier::zk::ZkStream::new([7; 32]);
+            let committed = crate::stack_open::commit_zk(&mut ps, &data, stack, log_inv_rate, &mut zk_rng);
+            if let Some(epsilon) = epsilon {
+                forge::arm(epsilon);
+            }
+            let ring = RingSwitchOpen {
+                offset: 0,
+                points: Vec::new(),
+            };
+            open(&mut ps, committed, data.clone(), &claims, &ring);
+            ps.into_proof()
+        };
+        let verify = |proof: &[u8], values: &[verifier::E]| {
+            verifier::verify_zk_point_opening(proof, stack, log_inv_rate, &points, values)
+        };
+        assert_eq!(verify(&prove(None), &values), Ok(()), "the honest opening");
+        let epsilon = F128::from_limbs([3, 5]);
+        let mut forged_values = values.clone();
+        forged_values[0] += verifier::E::new(3, 5);
+        let forged = prove(Some(epsilon));
+        assert_ne!(
+            verify(&forged, &values),
+            Ok(()),
+            "the forged opening does not prove the true value"
+        );
+        assert_eq!(
+            verify(&forged, &forged_values),
+            Ok(()),
+            "at 3193114e28 the forged opening proves the false value"
+        );
     }
 
     /// `What_kappa(x + s)`, `s = 2^log_domain`, from the verifier's subspace polynomials.
