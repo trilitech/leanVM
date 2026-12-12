@@ -203,6 +203,10 @@ pub(crate) fn verify_stacked_opening<V: Value>(
 /// stack `stack`, then the opening of point claims on aligned slices, `(offset, point)` each, of public values
 /// `values`. The transcript is seeded with zero words. A stack's opening (`ring_map`) draws the ring switch's map
 /// challenges after its grind; the key commitment's draws none.
+///
+/// Test only (feature `test-hooks`): a stack's opening is verified with every key taken as zero, so its hidden
+/// level-0 messages are read as their values, which no real verifier may do.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn verify_zk_point_opening(
     proof: &[u8],

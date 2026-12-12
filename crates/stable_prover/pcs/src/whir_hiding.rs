@@ -8,7 +8,7 @@
 //! is when `rank [[A_r, A_d], [0, P]] = rank A_r + rank P`. The difference is the number of `K` words of the data the
 //! values reveal beyond the public claims: the leak.
 
-use super::tests::{novel_x, pad_factor, rank};
+use super::tests::{novel_x, rank};
 use super::*;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use verifier::Subspace;
@@ -113,9 +113,14 @@ impl Model {
                     .collect()
             })
             .collect();
+        // The verifier's own multiplier `M(x)`, the code's.
+        let what_s = Subspace::new(kappa).at(verifier::K(1 << log_domain));
         let factor: Vec<F64> = points
             .iter()
-            .map(|&x| pad_factor(&Subspace::new(kappa), kappa, log_domain, x))
+            .map(|&x| {
+                let what_x = Subspace::new(kappa).at(verifier::K(x as u64));
+                F64(verifier::zk_padding_factor(&what_x[..=kappa], &what_s[..=kappa]).0)
+            })
             .collect();
 
         let mut weight = vec![F128::ZERO; words];

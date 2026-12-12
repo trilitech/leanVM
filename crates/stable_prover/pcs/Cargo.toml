@@ -15,6 +15,7 @@ tracing.workspace = true
 verifier.workspace = true
 
 [dev-dependencies]
+verifier = { workspace = true, features = ["test-hooks"] }
 primitives = { package = "stable_primitives", path = "../primitives", features = ["test-util"] }
 rand.workspace = true
 allocator.workspace = true
