@@ -6,6 +6,8 @@ use lean_vm_core::cpu::{prove, prove_zk, public_input_bytes, verify, verify_zk};
 use primitives::field::F128;
 use std::collections::BTreeMap;
 use verifier::zk::ZkStream;
+use verifier::zk::outer::{KeyShape, dry_shape, prover_record};
+use verifier::zk::record::Keys;
 use zkdsl_compiler::{compile, parse_with_replacements};
 
 /// Publishes `(x_0 x_1, x_2 + x_3)` of four private words, and hashes them into a loop of field arithmetic whose
@@ -176,5 +178,132 @@ fn every_zk_scalar_is_bound() {
             verifier::verify_execution_zk(program.bytecode(), &input, &bad).is_err(),
             "scalar {i} of {scalars}"
         );
+    }
+}
+
+/// A [`ZkStream`] that keeps every word it gives.
+struct Kept {
+    stream: ZkStream,
+    words: Vec<u64>,
+}
+
+impl verifier::zk::ZkRandomness for Kept {
+    fn next_word(&mut self) -> u64 {
+        let word = self.stream.next_word();
+        self.words.push(word);
+        word
+    }
+}
+
+/// The keys `doc/zk-mode.md` says the prover draws, read off the stream at their documented place: after the
+/// stack's group and paddings, before the key commitment's own.
+fn documented_keys(program: &Program, public_input: [F128; 2], proof: &[u8], words: &[u64]) -> (KeyShape, Keys) {
+    let shape = dry_shape(program.bytecode(), &public_input_bytes(&public_input), proof).unwrap();
+    let stack = shape.stack(RATE).unwrap();
+    let npad = verifier::derive_zk_config(stack.stack_log, RATE).unwrap().padding;
+    let lane = 1usize << (stack.stack_log - verifier::INITIAL_FOLDING_FACTOR);
+    let key_commitment_words = 4 * lane + stack.lanes() * npad;
+    let key_words = 2 * (4 + shape.mask_len() + shape.hidden + shape.aux);
+    let start = words.len() - key_commitment_words - key_words;
+    let mut e = words[start..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| verifier::E::new(lo, hi));
+    let mut dummies = Vec::new();
+    for _ in 0..2 {
+        let (u, v) = (e.next().unwrap(), e.next().unwrap());
+        dummies.extend([u, v, u * v]);
+    }
+    let _mask: Vec<_> = e.by_ref().take(shape.mask_len()).collect();
+    let hidden = e.by_ref().take(shape.hidden).collect();
+    let aux = e.by_ref().take(shape.aux).collect();
+    (shape, Keys { dummies, hidden, aux })
+}
+
+/// The keys at their documented place in the stream make every row of the proof's record hold, and its auxiliary
+/// values are what the proof carries under their keys; one key off, and a row fails. So the record checks what the
+/// plain verifier checks, over the hidden values the keys open.
+#[test]
+fn the_record_holds_at_the_documented_keys() {
+    let program = program();
+    let (secret, _) = two_witnesses();
+    let (witness, public_input) = witness(secret);
+    let mut kept = Kept {
+        stream: ZkStream::new([8; 32]),
+        words: Vec::new(),
+    };
+    let (proof, _) = prove_zk(&program, &witness, public_input, RATE, &mut kept).unwrap();
+    let (shape, keys) = documented_keys(&program, public_input, &proof, &kept.words);
+    let input = public_input_bytes(&public_input);
+    let holds = |keys: Keys| {
+        let recorder = prover_record(program.bytecode(), &input, &proof, keys).unwrap();
+        let failing = (recorder.rows().iter())
+            .filter(|[a, b, c]| recorder.evaluate(*a) * recorder.evaluate(*b) != recorder.evaluate(*c))
+            .count();
+        (failing, recorder)
+    };
+    let (failing, recorder) = holds(keys.clone());
+    assert_eq!(failing, 0, "every row holds at the documented keys");
+    assert_eq!(recorder.rows().len(), shape.rows);
+    // The auxiliary values are among the proof's scalars, in order, each under its key.
+    let read = verify_zk(&program, &public_input, &proof).unwrap().read;
+    let expected: Vec<verifier::E> = (recorder.aux_values().iter().zip(&keys.aux))
+        .map(|(&v, &k)| v + k)
+        .collect();
+    assert!(read.scalars.windows(shape.aux).any(|window| window == expected));
+    for which in [0, shape.hidden / 2, shape.hidden - 1] {
+        let mut wrong = keys.clone();
+        wrong.hidden[which] += verifier::E::ONE;
+        assert!(holds(wrong).0 > 0, "hidden key {which} of {} off", shape.hidden);
+    }
+}
+
+/// What a simulator would have to produce: past the shape, a zk proof's sent values look uniform. Two witnesses of
+/// one public input, each proved from its own seed: no sent value repeats at its place across the two proofs, and
+/// the bits of every sent value and opened symbol are balanced, overall and position by position. The values left
+/// out are public by design: the announced sizes, the record's counts and the grinding nonces, all below `2^40` (a
+/// uniform scalar is with probability `2^-88`). One seed for both would reuse every pad, and the hidden values two
+/// runs share would repeat: a seed is for one proof.
+#[test]
+fn zk_proofs_look_uniform_past_their_shape() {
+    let program = program();
+    let (a, b) = two_witnesses();
+    let (proof_a, public_input) = prove_with(&program, a, 21);
+    let (proof_b, _) = prove_with(&program, b, 22);
+    let read_a = verify_zk(&program, &public_input, &proof_a).unwrap().read;
+    let read_b = verify_zk(&program, &public_input, &proof_b).unwrap().read;
+    assert_eq!(read_a.scalars.len(), read_b.scalars.len());
+    let public = |e: &verifier::E| e.c1 == 0 && e.c0 < 1 << 40;
+    let mut repeated = 0;
+    let mut sent = Vec::new();
+    for (x, y) in read_a.scalars.iter().zip(&read_b.scalars) {
+        if public(x) || public(y) {
+            continue;
+        }
+        repeated += usize::from(x == y);
+        sent.extend([x.c0, x.c1, y.c0, y.c1]);
+    }
+    assert_eq!(repeated, 0, "a sent value repeats across the two witnesses");
+    // The opened symbols of every Merkle opening, the zeros a leaf begins with left out.
+    let symbols: Vec<u64> = (read_a.openings.iter().chain(&read_b.openings))
+        .flatten()
+        .flat_map(|path| path.leaf.iter().map(|word| word.0))
+        .filter(|&word| word != 0)
+        .collect();
+    for (what, words) in [("sent scalars", &sent), ("opened symbols", &symbols)] {
+        let n = words.len() as f64;
+        assert!(n > 1000.0, "{what}: {n} words");
+        let ones: u64 = words.iter().map(|w| u64::from(w.count_ones())).sum();
+        let deviation = (ones as f64 - 32.0 * n) / (16.0 * n).sqrt();
+        assert!(deviation.abs() < 6.0, "{what}: {deviation:.1} sigma off balance");
+        for bit in 0..64 {
+            let set = words.iter().filter(|&&w| w >> bit & 1 == 1).count() as f64;
+            let deviation = (set - n / 2.0) / (n / 4.0).sqrt();
+            assert!(
+                deviation.abs() < 6.0,
+                "{what}: bit {bit} {deviation:.1} sigma off balance"
+            );
+        }
     }
 }

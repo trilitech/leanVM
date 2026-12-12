@@ -13,6 +13,11 @@ pub struct ProverState<F, S> {
     proof: Vec<u8>,
     /// The openings so far, in protocol order.
     openings: Vec<Vec<u8>>,
+    /// A zk-mode prover's one-time pads (`doc/zk-mode.md`, "The pads"): while `hiding`, the `next`-th scalar sent
+    /// travels as itself plus `keys[next]`, which is what the state absorbs. Empty for a plain proof.
+    keys: Vec<[u64; 2]>,
+    next: usize,
+    hiding: bool,
     search: PhantomData<S>,
 }
 
@@ -32,8 +37,33 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
             fs,
             proof: Vec::new(),
             openings: Vec::new(),
+            keys: Vec::new(),
+            next: 0,
+            hiding: false,
             search: PhantomData,
         }
+    }
+
+    /// The pads the hidden scalars take, in order (`doc/zk-mode.md`, "The pads").
+    pub fn set_keys(&mut self, keys: Vec<F>) {
+        self.keys = keys.into_iter().map(Scalar::to_limbs).collect();
+    }
+
+    /// Start or stop sending scalars under the pads.
+    pub fn set_hiding(&mut self, hiding: bool) {
+        self.hiding = hiding;
+    }
+
+    /// How many pads the hidden scalars have taken.
+    pub fn keys_used(&self) -> usize {
+        self.next
+    }
+
+    /// The proof so far, as [`Self::into_proof`] would give it: what a verifier walking the transcript up to here reads.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut proof = self.proof.clone();
+        proof.extend(self.openings.iter().rev().flatten());
+        proof
     }
 
     pub fn into_proof(mut self) -> Vec<u8> {
@@ -62,6 +92,14 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
     /// inseparable: you cannot send without binding).
     #[inline]
     pub fn add_scalar(&mut self, x: F) {
+        let x = if self.hiding {
+            let ([x0, x1], [k0, k1]) = (x.to_limbs(), self.keys[self.next]);
+            self.next += 1;
+            // Addition in characteristic two: the limbs' XOR.
+            F::from_limbs([x0 ^ k0, x1 ^ k1])
+        } else {
+            x
+        };
         self.fs.observe(x);
         self.send(x.to_limbs());
     }

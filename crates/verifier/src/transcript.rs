@@ -11,7 +11,11 @@ use crate::field::{E, K};
 use crate::hash::{Digest, STATE_LANES, keccak_f};
 use crate::merkle::{MerklePath, hash_leaf, hash_pair};
 use crate::multilinear::{log2_strict, poly_eval};
+use crate::value::Value;
 use crate::{VerifierError, require};
+
+/// What a dry walk reads for an opening's bytes.
+static ZEROS: [u8; 4096] = [0; 4096];
 
 const DS_OBSERVE: u64 = 1;
 pub(crate) const DS_POW_NONCE: u64 = 4;
@@ -114,6 +118,12 @@ pub struct Transcript<'a> {
     sponge: Sponge,
     read: Read,
     checked: bool, // false for a replay, which walks the proof and checks none of it
+    /// A zk-mode walk's hidden section (`doc/zk-mode.md`): the scalars read now are hidden, and how many have been.
+    hiding: bool,
+    hidden: usize,
+    /// A walk over a proof of zeros, which counts a zk-mode record's shape: it reads past the proof's end, and checks
+    /// nothing a value decides.
+    dry: bool,
 }
 
 impl<'a> Transcript<'a> {
@@ -123,13 +133,60 @@ impl<'a> Transcript<'a> {
             sponge: Sponge::new(fiat_shamir_iv, public_input),
             read: Read::default(),
             checked,
+            hiding: false,
+            hidden: 0,
+            dry: false,
         }
+    }
+
+    /// A walk of `prefix` then zeros: no check that reads a value runs, but the record's rows are made. The prefix is
+    /// the announced shape, which the walk's path follows; every byte past it, opening or scalar, is zero.
+    pub fn dry(prefix: &'a [u8], fiat_shamir_iv: Digest, public_input: Digest) -> Self {
+        Self {
+            dry: true,
+            ..Self::new(prefix, fiat_shamir_iv, public_input, true)
+        }
+    }
+
+    /// Start or stop reading scalars as hidden.
+    pub fn set_hiding(&mut self, hiding: bool) {
+        self.hiding = hiding;
+    }
+
+    /// How many hidden scalars have been read.
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// The next scalar, as the value it stands for: under its key if hidden.
+    pub fn next_value<V: Value>(&mut self) -> Result<V, VerifierError> {
+        let sent = self.next_scalar()?;
+        let key = self.hiding.then(|| {
+            self.hidden += 1;
+            self.hidden - 1
+        });
+        Ok(V::read(sent, key))
+    }
+
+    pub fn next_values<V: Value>(&mut self, count: usize) -> Result<Vec<V>, VerifierError> {
+        (0..count).map(|_| self.next_value()).collect()
+    }
+
+    /// Whether the checks on the proof's values run: a checked walk's, but not a dry one's. The record's rows are made
+    /// whenever [`Self::checked`] holds.
+    pub fn checks_values(&self) -> bool {
+        self.checked && !self.dry
     }
 
     /// Whether the proof's checks run. Every one a replay skips is behind this, and nothing else is but
     /// work only a check reads.
     pub fn checked(&self) -> bool {
         self.checked
+    }
+
+    /// Whether this walk is a dry one.
+    pub fn is_dry(&self) -> bool {
+        self.dry
     }
 
     pub fn sample(&mut self) -> E {
@@ -146,6 +203,9 @@ impl<'a> Transcript<'a> {
     }
 
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], VerifierError> {
+        if self.dry && self.proof.len() < N {
+            return Ok([0; N]);
+        }
         let (bytes, rest) = self.proof.split_first_chunk().ok_or(VerifierError::ProofExhausted)?;
         self.proof = rest;
         Ok(*bytes)
@@ -157,6 +217,9 @@ impl<'a> Transcript<'a> {
 
     /// The last `n` bytes left, for the back cursor.
     fn back(&mut self, n: usize) -> Result<&'a [u8], VerifierError> {
+        if self.dry {
+            return Ok(&ZEROS[..n]);
+        }
         let at = self.proof.len().checked_sub(n).ok_or(VerifierError::ProofExhausted)?;
         let (rest, token) = self.proof.split_at(at);
         self.proof = rest;
@@ -187,7 +250,7 @@ impl<'a> Transcript<'a> {
         }
         let nonce = self.next()?;
         let pow = self.sponge.absorb_nonce(nonce);
-        if self.checked {
+        if self.checks_values() {
             let mask = 1u64.checked_shl(bits).map_or(u64::MAX, |bit| bit - 1);
             require(pow & mask == 0, VerifierError::GrindingNonce)?;
         }
@@ -237,7 +300,7 @@ impl<'a> Transcript<'a> {
             levels.push(level);
         }
         require(
-            !self.checked || nodes.iter().all(|&(_, node)| node == root),
+            !self.checks_values() || nodes.iter().all(|&(_, node)| node == root),
             VerifierError::MerkleRootMismatch,
         )?;
         fn find<T>(nodes: &[(u64, T)], index: u64) -> &T {
@@ -260,23 +323,23 @@ impl<'a> Transcript<'a> {
 
     /// returns q(X) := c0 + c1X + c2X^2 + ..., after the round's grind: the round's error is the degree of the whole
     /// round polynomial, eq factor included, over `|E|`.
-    pub fn sumcheck_round_poly(
+    pub fn sumcheck_round_poly<V: Value>(
         &mut self,
         count: usize,
-        claim: E,
+        claim: V,
         eq_factor: Option<E>,
-    ) -> Result<Vec<E>, VerifierError> {
+    ) -> Result<Vec<V>, VerifierError> {
         let poly = match eq_factor {
             // `q(0) + q(1) == claim`. The transcript contains c0, c2, c3 ...
             None => {
-                let constant = self.next_scalar()?;
-                let tail = self.next_scalars(count - 2)?;
-                [vec![constant, claim + tail.iter().sum()], tail].concat()
+                let constant = self.next_value()?;
+                let tail = self.next_values(count - 2)?;
+                [vec![constant, claim + tail.iter().copied().sum()], tail].concat()
             }
             // `(1 + r) q(0) + r q(1) == claim`. The transcript contains c1, c2, c3 ... (r := eq_factor)
             Some(eq_factor) => {
-                let tail = self.next_scalars(count - 1)?;
-                [vec![claim + eq_factor * tail.iter().sum::<E>()], tail].concat()
+                let tail = self.next_values(count - 1)?;
+                [vec![claim + tail.iter().copied().sum::<V>() * eq_factor], tail].concat()
             }
         };
         self.grind_check(grinding_bits((count - 1 + usize::from(eq_factor.is_some())) as u128))?;
@@ -285,17 +348,20 @@ impl<'a> Transcript<'a> {
 
     /// The cursors meet, nothing of the proof left unread: what the walk read.
     pub fn finish(self) -> Result<Read, VerifierError> {
+        if self.dry {
+            return Ok(self.read);
+        }
         require(self.proof.is_empty(), VerifierError::ProofNotConsumed)?;
         Ok(self.read)
     }
 }
 
-pub fn sumcheck(
+pub fn sumcheck<V: Value>(
     transcript: &mut Transcript,
-    mut claim: E,
+    mut claim: V,
     count: usize,
     equalities: &[Option<E>],
-) -> Result<(Vec<E>, E), VerifierError> {
+) -> Result<(Vec<E>, V), VerifierError> {
     let mut point = Vec::with_capacity(equalities.len());
     for &equality in equalities {
         let message = transcript.sumcheck_round_poly(count, claim, equality)?;

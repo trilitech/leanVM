@@ -285,7 +285,7 @@ pub fn verify_whir(
     root: Digest,
     evaluate_basis: &dyn Fn(&[E]) -> E,
     zk: bool,
-) -> Result<(), VerifierError> {
+) -> Result<Option<(E, E, E)>, VerifierError> {
     let config = if zk {
         derive_zk_config(log_n, log_inv_rate)?
     } else {
@@ -294,6 +294,10 @@ pub fn verify_whir(
     let levels = config.folds.len();
 
     let mut claim = target;
+    // A zk-mode opening's target is hidden: level 0's running claim is `slope * target + claim`, and after its rounds
+    // the prover reveals it (`doc/zk-mode.md`, "The revealed claim").
+    let mut slope = E::ONE;
+    let mut revealed = None;
     let mut alphas: Vec<E> = Vec::new();
     let mut glued: Vec<GluedClaim> = Vec::new();
     let mut current_root = root;
@@ -307,8 +311,16 @@ pub fn verify_whir(
             let alpha = transcript.sample();
             let beta = transcript.sample();
             claim = u0 + beta * c0 + alpha * (u0 + claim + alpha * w + beta * (c0 + c1));
+            if level == 0 {
+                slope *= alpha;
+            }
             alphas.push(alpha);
             rounds.push(FoldRound { alpha, beta });
+        }
+        if zk && level == 0 {
+            let sent = transcript.next_scalar()?;
+            revealed = Some((slope, claim, sent));
+            claim = sent;
         }
 
         // The folded padding: its `padding` coefficients, one more per fold round.
@@ -341,7 +353,7 @@ pub fn verify_whir(
             transcript.grind_check(QUERY_GRINDING_BITS)?;
             let queries = sample_queries(transcript, block_length, config.queries[level])?;
             let words = transcript.merkle(current_root, block_length, &queries, row_words, leaf_words)?;
-            if transcript.checked() {
+            if transcript.checks_values() {
                 for (&query, row) in queries.iter().zip(words) {
                     let x = K(query);
                     let value = fold_row(lanes_of(&row), x, &rounds);
@@ -352,8 +364,8 @@ pub fn verify_whir(
                 }
             }
             let (tail, claim) = sumcheck(transcript, claim, 3, &vec![None; mu])?;
-            if !transcript.checked() {
-                return Ok(());
+            if !transcript.checks_values() {
+                return Ok(revealed);
             }
             // Each glued claim is rebound at the terminal point: the alphas its
             // level drew after it was made, then the tail.
@@ -364,7 +376,7 @@ pub fn verify_whir(
                 weight += glued_claim.scalar * (glued_claim.weight_at)(&point[glued_claim.fold_start..])?;
             }
             let terminal = weight * multilinear_eval(&folded[..1 << mu], &tail)?;
-            return require(terminal == claim, VerifierError::WhirTerminal);
+            return require(terminal == claim, VerifierError::WhirTerminal).map(|()| revealed);
         }
 
         let halves = transcript.next_scalars(2)?;
