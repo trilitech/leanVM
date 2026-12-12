@@ -436,6 +436,98 @@ For the formal model, what the fixes after the independent review of `3193114e28
 9. **The ring switch's target** is computed as `sum_k B_k^(2^k)` by Horner in squarings, `B_k = c_k^(2^-k) sum_i (x^(2^-k))^i s_i` (`ring_switch::ring_target`): the same value, so plain proofs are unchanged, but a recording walk makes 63 product rows there instead of 672 (seven squares per slice, then `sum_p 8p`). The record, the auxiliary values and the outer proof shrink accordingly (about 14 KB of a TzEL transfer's zk proof).
 10. **The prover rejects bad challenges** (section 4.9): the honest prover is a loop of at most `MAX_ZK_ATTEMPTS = 8` attempts, each drawing fresh words from the stream in section 3.2's order, kept at the first whose public transcript satisfies the predicate `G` (`zk_checks::stack_opening_ok`, `zk_checks::key_opening_ok`, `spartan_challenges_ok`), and an error after eight. The simulator is rejection sampling on the same `G`. The verifier and the wire format are unchanged. The model's honest-prover distribution is the conditional one, and its zero-knowledge statement is about it; the soundness statement is untouched.
 
+### 4.13 Changes: one commitment (the keys in the stack)
+
+For the formal model, what moving the key vector into the main stack changes. It supersedes sections 4.4's key layout, 4.6 and 4.7, and the parts of 3.7, 4.8 and 4.9 on the key commitment; stage-1 and stage-3 vectors made before it no longer match. Plain proofs are unchanged (`identical_proofs`).
+
+**Why the opening must be in the clear.** With the keys in the stack, the stack's opening is also the keys' opening, so it can only come after the outer proof, whose rows bind the keys. Section 4.6's opening hid its level-0 tables, `padfold` and high part under keys and carried its claim as a node into the record, which the outer proof proves: that is circular once the keys are opened by the same opening. So the one opening runs in the clear, and the stack's layout masks it, as the key stack's layout masked the key opening.
+
+1. **The layout** (`verifier::zk::zk_stack`, `ZkStack`). The stack has 64 committed lanes of `2^(m - 6)` words, every one committed (no absent lanes). Lanes `UNIFORM_LANES = [0, 1, 2, 3, 51, 55, 59, 63]` hold uniform words. The plain stack's blocks are moved lane by lane around them (`ZkStack::lane_map`, `ZkStack::physical`): blocks of a lane or more, and the key block, largest first, each take the lowest aligned run of free lanes; then each lane of the smaller blocks (which the plain layout packs into lanes, as before) takes the lowest free lane. A block keeps its alignment and its in-lane offsets, so a claim's point is unchanged and only its offset moves. The key vector (section 4.4's words, unchanged, dummies, mask, hidden keys, aux keys, in that order) is one aligned run from `keys_offset`. Every other lane is zero. `m` is the least at least the plain stack's and `MIN_STACKED_LOG` with a zk query table at `(m, r)` and a placement that fits. TzEL's 2-input transfer: `m = 19` as before (39 plain lanes, one key lane), and no key commitment.
+2. **Why these lanes.** The rank test (`whir_hiding.rs`) at `kappa = 4` and 5 shows what the clear opening needs. Lane 0 must be uniform, as must its quad (the first two rounds' sides). Four more uniform lanes are needed, in four distinct quads, together setting bits 2 to 5, so that each of the last four rounds has a uniform lane on its `G` side. And the group claim must weight every uniform lane. A data-first layout (lane 0 data), or the two-commitment layout (group after the data), leaks 10 to 42 `K` words. Two late lanes leak at every size, and late lanes in one quad leak. A group claim on lanes 0 to 3 alone leaks 2 words when the data stays below lane 32. A bit permutation or XOR of the plain layout cannot place more than 32 data lanes around such a set, hence the lane map.
+3. **The draw order** (section 3.2): the key vector, the uniform lanes in `UNIFORM_LANES` order, the 64 lanes' paddings, the salts. The stack's random group of section 3.3 is gone.
+4. **The wire order.**
+   - The announced shape and the record's three counts are read before the stack's root, since the counts size the key block and the layout. Each count must have a zero second limb and be below `2^32`.
+   - Then the root and the OOD answer (both commitments' OOD samples become this one).
+   - Then the plain messages, with the ring switch's map drawn where the plain walk draws it.
+   - Then the auxiliary values and the outer proof (`tau`, `alpha`, rounds, `gamma`).
+   - Then the **group claim**: the verifier samples a point `p` of `m - 6` variables and a scalar `c_j` per uniform lane. The prover sends `mu = sum_j c_j lane_(u_j)(p)` in the clear, then grinds `BATCH_GRINDING_BITS`.
+   - Then the batching challenge `lambda`, then the opening (`verify_zk_opening`, `pcs::open_zk`), in the clear, with the salts at level 0.
+5. **The claims.** The opening batches, in order:
+   - the ring switch's claim;
+   - the point claims;
+   - the OOD claim;
+   - the row claim and the mask claim (section 4.5);
+   - the group claim, last.
+
+   A plain claim whose value is a node `c + sum_i a_i k_i` (a constant plus keys, through the record) is moved onto the keys. Its weight gains `a_i` at key `i`'s word, and its value becomes the public `c` (`Recorder::pull_back`). One pull-back covers every claim, scaled by its power of `lambda`, after `lambda` is known (`zk::outer::opening_keys`, `entry_weight`). The row and mask claims' values are public, as before, and their weights are on the key block. So every value is public and the opening checks an `E` value as a plain one does.
+6. **Removed.** The key commitment and its root, OOD, group claim, opening and query terms. The hidden level-0 tables, `padfold` and high part (113 hidden scalars fewer in TzEL's transfer). The opening's terminal row of the record. `ZkOpening`. `zk_checks::low_part_onto`, `stack_ood_masked`, `stack_opening_ok` and `key_opening_ok`.
+
+**Soundness** (section 4.8, revised).
+- **Binding.** The keys are words of the stack, so after `z_0` the prover faces one message `g*`, which fixes the stack and the keys together, before the bus. The key commitment's OOD term is gone. Each hidden value is `sent - k*` from the moment it is sent, as before.
+- **Order.** Each claim is a fixed linear functional of `g*` before `lambda`:
+  - the plain claims' weights come from challenges drawn before `lambda`;
+  - their nodes' coefficients `a_i` are fixed by the record, whose challenges are all drawn before `lambda`;
+  - the row and mask claims' weights come from `gamma` and the outer proof's point, drawn before `lambda`;
+  - the group claim's `p` and `c_j` are drawn before `mu` is sent, and `mu` before the grind and `lambda`.
+
+  Moving a node's key part onto the weight is the identity `<W, g> = c + <a, k>` iff `<W + a, g> = c`, applied before batching, so the batched claim is true iff each is, except with the batching error.
+- **The table.**
+
+| message | error | grind |
+| --- | --- | --- |
+| the stack's OOD point `z_0` | `C(L, 2) m / |E|` at the padded degree, as before | 15 bits (zk table at `(m, r)`) |
+| the group claim's `p` and `c_j` | none: one more claim, true or false at any point | none |
+| `lambda` | `(J + 1) L / |E|`, `J = 1 + points + 1 + 2 + 1 <= MAX_STACKED_CLAIMS` | 13 bits |
+| the opening's fold rounds, OOD points, queries, tail | as the zk table's search at `(m, r)`, unchanged | the PCS's |
+| the record | as before, without the opening's terminal row | none |
+| the outer proof | as before | as before |
+
+  The zk query table is unchanged. Its entry is read at the merged stack's `m`, which can exceed the plain stack's by one when the key block does not fit.
+
+**Hiding** (sections 3.7 and 4.9, revised). Lemma K' replaces Lemmas L, R and K. Its form is Lemma K's: a rank condition on the map from the uniform words, the paddings and the secret words (data and keys) to every value the opening shows. Those values are:
+- the tables;
+- `L` and `H`;
+- `mu`;
+- `y_0`;
+- the rows;
+- `padfold`.
+
+The claims' values are public (data claims moved onto the keys, as in item 5). The three lemmas:
+
+- **K'1 (rows and `padfold`).** The base case is the `K`-span of the 64 lanes' fold weights times polynomials of degree below 2. It must be the 15-dimensional space of degree at most 7 whose top coefficient lies in `K prod beta`. The lift to every degree is K1's.
+- **K'2 (the folded lane).** The base case is the uniform lanes' span at degree below 3, which must be the 17-dimensional `T_3`. It lifts as in K2, so the uniform lanes reach every folded lane the layout admits.
+- **K'3 (tables, `mu`, `y_0`).** On the kernel of the folded lane, the 24 table scalars, `mu` and `y_0` are 52 `K` words. The claim after the last round is zero there, so they span at most 50. The condition is that the uniform lanes' kernel vectors of degree below 32, under the opening's own weight, reach 50.
+
+`the_zk_opening_hides_at_real_sizes` checks K'3 at `kappa = 10` and 12, with the batching by powers and independently. The uniform lanes' folded rank (75) equals all lanes'. On the kernel, they reach 50, and every lane with the claims' values factored out reaches no more.
+
+`the_zk_stacks_base_cases_hold` checks K'1 (15) and K'2 (17), and that lanes `{0, 1, 2, 3, 63}` fall short.
+
+`the_zk_opening_reveals_nothing_past_its_claims` checks the full level-0 view. It covers tables, folded lane, `mu`, OOD, every lane's rows and `padfold`, and leaks nothing at every data lane count from 1 to 56 at `kappa = 4`, and at four counts at `kappa = 5`. `the_zk_opening_needs_each_part_of_its_layout` checks that each part of item 2 is needed.
+
+K3's upper bound of 26 became 50 by the same argument, not formalized. As before, the lemma's failure probability over the challenges is not bounded usefully: it rests on Schwartz-Zippel at the weight's degree. So the prover's predicate makes it exact on accepted transcripts. `zk_checks::zk_opening_ok` (fold roots outside `K`; rank 15; rank 17; K'3 rank `ZK_KERNEL_RANK = 50`) replaces `stack_opening_ok` and `key_opening_ok`.
+
+The simulator draws:
+- the stack content: any content whose claims take the honest public values, the `y_0` it sends, and `mu`, with uniform lanes and paddings;
+- the outer proof as step 5.
+
+It then runs the honest opening. The hybrids are H1 (one commitment: `Q N 2^-256`), H2 (the opening from a made-up stack, Lemma K', zero on `G`), H3 and H4 as before. H5 goes, as Lemmas L and R are not used. Lemma P now covers the bus, the bytecode share, the table sumcheck, the Keccak reduction and the auxiliary values only.
+
+**Costs**, TzEL zk proofs, measured on an M-series Mac mini, the two builds interleaved over two rounds of five repeats each (another job was running on the machine):
+
+| proof | rate | proof size (KiB) | prove (ms) | verify (ms) |
+| --- | --- | --- | --- | --- |
+| transfer, 2 inputs | 1/8 | 177.8 to 133.2 | 75 to 70 | 4.5 to 3.6 |
+| transfer, 2 inputs | 1/16 | 160.4 to 118.4 | 92 to 85 | 4.1 to 3.5 |
+| transfer, 1 input | 1/8 | 179.1 to 129.7 | 64 to 53 | 4.7 to 3.5 |
+| shield | 1/16 | 160.7 to 114.2 | 74 to 59 | 4.1 to 3.4 |
+
+Across the ten shapes, proofs are 25 to 29% smaller, proving is 5 to 20% faster and verifying is 15 to 25% faster. The removed parts are:
+- the key opening: 2478 entries, 2^17 words;
+- the 113 hidden scalars;
+- the opening's record row.
+
+The opened rows grow from 44 to 64 lanes. The in-guest verifier is estimated at about 74k cycles fewer per child: the key opening's WHIR, about 61k, and its `padfold` check, about 13k, against about 3k more in the main opening's group claim and lane remap. That is about 270k to 199k cycles at rate 1/8 and 236k to 180k at 1/16. The prover encodes 64 lanes instead of about 44 (zero lanes could be skipped) and builds level 0's batched weight densely (`2^m` `E` words).
+
 ## 5. Formalization map
 
 What each step of the argument would reuse in `formal/`:

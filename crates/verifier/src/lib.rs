@@ -141,23 +141,11 @@ pub const MAX_STACKED_CLAIMS: usize = 512;
 /// The weight a claim puts on the stack, and the value it claims for it.
 type StackClaim<'a, V = E> = (Box<dyn Fn(&[E]) -> E + 'a>, V);
 
-/// A zk-mode opening's random group (`doc/zk-mode.md`, "The group claim"): its first word and its slice's variables.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct GroupSlice {
-    pub offset: u64,
-    pub variables: usize,
-}
-
 /// Discharge every claim on the committed stack in one opening: the same powers of one challenge
 /// batch the values into the target, and the weights into the basis WHIR evaluates at its terminal point.
 ///
 /// The challenge is drawn right after the ring switch's map challenges, one verifier message under their one grind
 /// (`BATCH_GRINDING_BITS`), so it takes no grind of its own.
-///
-/// A zk-mode opening (`zk` given) runs on the padded code. The stack's hides its level-0 messages and carries its
-/// target, a node, through every level to a recorded terminal check. The key commitment's first takes one more claim,
-/// on its random group: a point of the group's slice, then the group's value there, in the clear, and a grind before
-/// the batching challenge.
 pub(crate) fn verify_stacked_opening<V: Value>(
     transcript: &mut Transcript,
     root: Digest,
@@ -165,20 +153,7 @@ pub(crate) fn verify_stacked_opening<V: Value>(
     lanes: usize,
     log_inv_rate: usize,
     claims: Vec<StackClaim<'_, V>>,
-    zk: Option<&zk::ZkStack>,
 ) -> Result<(), VerifierError> {
-    let mut claims = claims;
-    if let Some(group) = zk.and_then(zk::ZkStack::group_slice) {
-        let point = transcript.samples(group.variables);
-        let value = transcript.next_value::<V>()?;
-        let point = multilinear::Placement {
-            variables: group.variables,
-            index: group.offset,
-        }
-        .stack_point(&point, stack_log);
-        claims.push((Box::new(move |x| eq_eval(&point, x)), value));
-        transcript.grind_check(BATCH_GRINDING_BITS)?;
-    }
     let values: Vec<V> = claims.iter().map(|(_, value)| *value).collect();
     require(claims.len() <= MAX_STACKED_CLAIMS, VerifierError::StackedClaims)?;
     let scales = powers(transcript.sample(), claims.len());
@@ -195,35 +170,76 @@ pub(crate) fn verify_stacked_opening<V: Value>(
         target,
         root,
         &evaluate_basis,
-        zk.map(zk::ZkStack::opening),
+        false,
+    )
+}
+
+/// A zk stack's opening (`doc/zk-mode.md`, "The one-key opening"), in the clear: the group claim first (a point `p`
+/// of a lane's variables and a scalar `c_j` per uniform lane, the value `sum_j c_j lane_j(p)`, a grind of
+/// `BATCH_GRINDING_BITS`), then the batching challenge, whose powers batch `claims` and the group claim, last.
+/// `extra` is a part of the batched claim that depends on the powers: given them, the value it adds to the target
+/// and the weight it adds to the basis.
+pub(crate) fn verify_zk_opening(
+    transcript: &mut Transcript,
+    root: Digest,
+    stack: &zk::ZkStack,
+    log_inv_rate: usize,
+    mut claims: Vec<StackClaim<'_>>,
+    extra: impl FnOnce(&[E]) -> (E, Box<dyn Fn(&[E]) -> E + '_>),
+) -> Result<(), VerifierError> {
+    let lane_vars = stack.lane_vars();
+    let point = transcript.samples(lane_vars);
+    let lane_scales = transcript.samples(zk::UNIFORM_LANES.len());
+    let value = transcript.next_scalar()?;
+    claims.push((
+        Box::new(move |x| {
+            let (low, lane) = x.split_at(lane_vars);
+            let eq_lanes = eq_kernel(lane);
+            let lanes =
+                (zk::UNIFORM_LANES.iter().zip(&lane_scales)).fold(E::ZERO, |acc, (&u, &c)| acc + c * eq_lanes[u]);
+            eq_eval(&point, low) * lanes
+        }),
+        value,
+    ));
+    transcript.grind_check(BATCH_GRINDING_BITS)?;
+    require(claims.len() <= MAX_STACKED_CLAIMS, VerifierError::StackedClaims)?;
+    let scales = powers(transcript.sample(), claims.len());
+    let (extra_value, extra_weight) = extra(&scales);
+    let evaluate_basis = |point: &[E]| {
+        let weights: Vec<E> = claims.iter().map(|(weight, _)| weight(point)).collect();
+        dot(&scales, &weights) + extra_weight(point)
+    };
+    let values: Vec<E> = claims.iter().map(|(_, value)| *value).collect();
+    let target = dot(&scales, &values) + extra_value;
+    verify_whir(
+        transcript,
+        stack.stack_log,
+        stack.lanes(),
+        log_inv_rate,
+        target,
+        root,
+        &evaluate_basis,
+        true,
     )
 }
 
 /// A zk-mode commitment and its opening on their own, for the prover's tests: the root and the OOD sample of the zk
 /// stack `stack`, then the opening of point claims on aligned slices, `(offset, point)` each, of public values
-/// `values`. The transcript is seeded with zero words. A stack's opening (`ring_map`) draws the ring switch's map
-/// challenges after its grind; the key commitment's draws none.
-///
-/// Test only (feature `test-hooks`): a stack's opening is verified with every key taken as zero, so its hidden
-/// level-0 messages are read as their values, which no real verifier may do.
+/// `values`, the OOD claim, two claims of weight zero where a proof's key claims go, and the group claim. The
+/// transcript is seeded with zero words.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn verify_zk_point_opening(
     proof: &[u8],
-    stack: zk::ZkStack,
+    stack: &zk::ZkStack,
     log_inv_rate: usize,
     claims: &[(u64, Vec<E>)],
     values: &[E],
-    ring_map: bool,
 ) -> Result<(), VerifierError> {
     let mut transcript = Transcript::new(proof, Digest([0; 32]), Digest([0; 32]), true);
     let halves = transcript.next_scalars(2)?;
     let root = Digest::from_halves(halves[0], halves[1]);
     let ood = read_ood(&mut transcript, stack.stack_log, OOD_GRINDING_BITS)?;
-    if ring_map {
-        transcript.grind_check(BATCH_GRINDING_BITS)?;
-        transcript.samples(2 * ring_switch::RING_MAP_WIDTH);
-    }
     let mut stack_claims: Vec<StackClaim> = claims
         .iter()
         .zip(values)
@@ -240,15 +256,12 @@ pub fn verify_zk_point_opening(
         })
         .collect();
     stack_claims.push(ood);
-    verify_stacked_opening(
-        &mut transcript,
-        root,
-        stack.stack_log,
-        stack.lanes(),
-        log_inv_rate,
-        stack_claims,
-        Some(&stack),
-    )?;
+    for _ in 0..2 {
+        stack_claims.push((Box::new(|_| E::ZERO), E::ZERO));
+    }
+    verify_zk_opening(&mut transcript, root, stack, log_inv_rate, stack_claims, |_| {
+        (E::ZERO, Box::new(|_| E::ZERO))
+    })?;
     transcript.finish().map(drop)
 }
 
@@ -357,7 +370,7 @@ pub fn verify_keccak_batch(
     // The commitment encodes the lanes the states fill, as an execution proof's does.
     let states = (STATE_LANES * shape.segments()) as u64;
     let lanes = layout::committed_lanes(states << log_steps, stack_log);
-    verify_stacked_opening(&mut transcript, root, stack_log, lanes, log_inv_rate, claims, None)?;
+    verify_stacked_opening(&mut transcript, root, stack_log, lanes, log_inv_rate, claims)?;
     transcript.finish().map(drop)
 }
 
@@ -425,13 +438,14 @@ impl Walked {
 }
 
 /// The protocol, from the announced sizes to the bytecode's claim, over values `V`: a plain proof's walk (`V = E`,
-/// `zk` none) or a zk-mode one's ([`zk::outer`]), which reads the key commitment after the stack's, hides the scalars
-/// from the bus to the Keccak reduction's slices, and opens the stack with its random group's claim.
-pub(crate) fn walk_core<V: Value>(
+/// `zk` none) or a zk-mode one's ([`zk::outer`]), which reads the record's counts before the zk stack's commitment,
+/// hides the scalars from the bus to the Keccak reduction's slices, and leaves the stack's claims to the opening
+/// after the outer proof.
+pub(crate) fn walk_core<V: Value + 'static>(
     bytecode: &Bytecode,
     public_input: Digest,
     transcript: &mut Transcript,
-    zk: Option<&mut zk::outer::KeySection>,
+    zk: Option<&mut zk::outer::KeySection<V>>,
 ) -> Result<Walked, VerifierError> {
     // 1] memory log-size, table row counts, and log-inv-rate in WHIR
     let announced = transcript.next_scalars(2 + N_TABLES)?;
@@ -447,12 +461,23 @@ pub(crate) fn walk_core<V: Value>(
         VerifierError::PcsInverseRate,
     )?;
     let mut layout = build_layout(bytecode, log_memory, &table_rows)?;
-    let mut zk_stack = None;
-    if zk.is_some() {
-        let stack = zk::zk_stack(layout.stack_log, layout.stack_lanes, log_inverse_rate as usize)
-            .ok_or(VerifierError::CommittedSize)?;
+    let mut zk = zk;
+    // In zk mode, the record's counts, which size the key vector, and with it the zk stack (`doc/zk-mode.md`, "The
+    // one-key stack"): the plain stack's blocks are moved to the lanes its uniform ones leave free.
+    if let Some(section) = zk.as_deref_mut() {
+        let shape = section.read_counts(transcript)?;
+        let stack = zk::zk_stack(
+            &layout.blocks,
+            layout.stack_log,
+            2 * shape.entries(),
+            log_inverse_rate as usize,
+        )
+        .ok_or(VerifierError::CommittedSize)?;
+        for placement in layout.placements.iter_mut().flatten() {
+            placement.index = stack.physical(placement.index);
+        }
         (layout.stack_log, layout.stack_lanes) = (stack.stack_log, stack.lanes());
-        zk_stack = Some(stack);
+        section.stack = Some(stack);
     }
     require(
         (MIN_STACKED_LOG..=MAX_STACKED_LOG).contains(&layout.stack_log),
@@ -465,11 +490,10 @@ pub(crate) fn walk_core<V: Value>(
     let ood = read_ood(transcript, layout.stack_log, OOD_GRINDING_BITS)?;
     let ood: StackClaim<V> = (ood.0, V::from(ood.1));
 
-    // In zk mode, the key commitment (`doc/zk-mode.md`, "The key commitment"), then the hidden section: every scalar
-    // up to the Keccak reduction's slices travels under its key. Its OOD sample, like the stack's, leaves every later
-    // challenge a single key vector to face (`doc/zk-mode.md`, "Soundness").
-    if let Some(section) = zk {
-        section.read_commitment(transcript, log_inverse_rate as usize)?;
+    // In zk mode, the hidden section: every scalar up to the Keccak reduction's slices travels under its key. The
+    // stack's OOD sample, which binds the keys with the data, leaves every later challenge a single key vector to
+    // face (`doc/zk-mode.md`, "Soundness").
+    if zk.is_some() {
         transcript.set_hiding(true);
     }
 
@@ -551,15 +575,18 @@ pub(crate) fn walk_core<V: Value>(
     )];
     stack_claims.extend(claims.iter().filter_map(|claim| claim.on_stack(&layout)));
     stack_claims.push(ood);
-    verify_stacked_opening(
-        transcript,
-        root,
-        layout.stack_log,
-        layout.stack_lanes,
-        log_inverse_rate as usize,
-        stack_claims,
-        zk_stack.as_ref(),
-    )?;
+    // A zk-mode proof opens the stack after the outer proof, which gives the key vector's claims (`zk::outer`).
+    match zk {
+        Some(section) => section.defer(root, stack_claims),
+        None => verify_stacked_opening(
+            transcript,
+            root,
+            layout.stack_log,
+            layout.stack_lanes,
+            log_inverse_rate as usize,
+            stack_claims,
+        )?,
+    }
 
     // 8] The bus's bytecode claim, last: a pass over the bytecode.
     if transcript.checked() {

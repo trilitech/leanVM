@@ -121,6 +121,9 @@ pub struct Layout<'a> {
     pub stack_log: usize,
     /// The level-0 lanes the commitment encodes ([`committed_lanes`]).
     pub stack_lanes: usize,
+    /// Each stacked block's log size, the blocks laid largest first from 0: what a zk stack places
+    /// (`zk::zk_stack`).
+    pub blocks: Vec<usize>,
     pub table_log_heights: Vec<usize>,
     pub keccak: KeccakShape,
 }
@@ -772,7 +775,7 @@ fn stacked_blocks(columns: usize) -> Vec<usize> {
 
 /// The stack of columns of these log sizes: each stacked column's offset, its log size, floored at the PCS minimum,
 /// and the lanes its commitment encodes.
-fn stack(kappas: &[usize]) -> (BTreeMap<usize, u64>, usize, usize) {
+fn stack(kappas: &[usize]) -> (BTreeMap<usize, u64>, usize, usize, Vec<usize>) {
     let blocks = stacked_blocks(kappas.len());
     let block_kappas: Vec<usize> = blocks.iter().map(|&column| kappas[column]).collect();
     let (block_offsets, total_log) = stack_offsets(&block_kappas);
@@ -782,6 +785,7 @@ fn stack(kappas: &[usize]) -> (BTreeMap<usize, u64>, usize, usize) {
         blocks.into_iter().zip(block_offsets).collect(),
         stack_log,
         committed_lanes(placed, stack_log),
+        block_kappas,
     )
 }
 
@@ -824,7 +828,7 @@ pub fn build_layout<'a>(
 
     let keccak = keccak_shape(&table_log_heights);
     let kappas = column_kappas(&tables, log_memory, log_bytecode, &table_log_heights);
-    let (offsets, stack_log, stack_lanes) = stack(&kappas);
+    let (offsets, stack_log, stack_lanes, blocks) = stack(&kappas);
     let placement = |(column, &kappa): (usize, &usize)| {
         let index = match qkeccak_slot(column) {
             Some(slot) => offsets[&QKECCAK] + ((slot as u64) << kappa),
@@ -847,6 +851,7 @@ pub fn build_layout<'a>(
         placements,
         stack_log,
         stack_lanes,
+        blocks,
         table_log_heights,
         keccak,
     })

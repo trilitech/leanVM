@@ -1,15 +1,14 @@
-//! A zk-mode proof's prover side past the stage-1 commitment (`doc/zk-mode.md`, stages 2 and 3): the keys and their
-//! commitment, and after the stack's opening the auxiliary values, the outer Spartan and the key commitment's opening.
+//! A zk-mode proof's prover side past the stage-1 commitment (`doc/zk-mode.md`, stages 2 and 3): the keys, which the
+//! zk stack commits with the data, and after the hidden section the auxiliary values, the outer Spartan, and the
+//! key vector's share of the stack's one opening.
 
 use primitives::field::{F64, F128};
 use primitives::multilinear::eq_table;
 use primitives::transcript::ProverState;
 use verifier::zk::ZkRandomness;
-use verifier::zk::outer::{DUMMIES, KeyShape, mask_weights, prover_record, row_weights};
-use verifier::zk::record::Keys;
+use verifier::zk::outer::{DUMMIES, KeyShape, opening_keys, prover_record};
+use verifier::zk::record::{Keys, Recorder, Sym};
 use verifier::zk::spartan::{MaskClaim, RowClaim, log_rows, mask_weight};
-
-use crate::pcs;
 
 fn to_e(value: F128) -> verifier::E {
     let [c0, c1] = value.to_limbs();
@@ -161,17 +160,47 @@ fn word_weights(entries: &[verifier::E]) -> Vec<F128> {
     entries.iter().flat_map(|&w| [to_f(w), to_f(w * y)]).collect()
 }
 
-/// After the stack's opening: the record of the proof so far, the auxiliary values under their keys, the outer
-/// Spartan, and the key commitment's opening.
+/// What the outer proof leaves the opening: the record, the stack's claims' values, and the key vector's two claims.
+pub(crate) struct Outer {
+    shape: KeyShape,
+    recorder: Recorder,
+    values: Vec<Sym>,
+    rows: RowClaim,
+    mask: MaskClaim,
+}
+
+impl Outer {
+    /// The batched claim's weight on the key block's words, from the batching powers of the data claims and the two
+    /// key claims (`verifier::zk::outer::opening_keys`).
+    pub(crate) fn key_words(&self, scales: &[F128]) -> Vec<F128> {
+        let scales: Vec<verifier::E> = scales.iter().map(|&s| to_e(s)).collect();
+        assert_eq!(
+            scales.len(),
+            self.values.len() + 2,
+            "a power for each data claim and the two key claims"
+        );
+        let (entries, _) = opening_keys(
+            &self.recorder,
+            self.shape,
+            &self.values,
+            &scales,
+            &self.rows,
+            &self.mask,
+        );
+        word_weights(&entries)
+    }
+}
+
+/// After the hidden section: the record of the proof so far, the auxiliary values under their keys, and the outer
+/// Spartan. The stack's opening follows, its key claims from these.
 pub(crate) fn prove_outer(
     ps: &mut ProverState,
     bytecode: &verifier::Bytecode,
     public_input: &[u8; 32],
     vector: KeyVector,
-    committed: pcs::Committed,
-) {
+) -> Outer {
     let KeyVector { shape, keys, mask } = vector;
-    let recorder =
+    let (recorder, values) =
         prover_record(bytecode, public_input, &ps.snapshot(), keys.clone()).expect("the prover's own proof walks");
     assert_eq!(
         (recorder.hidden(), recorder.n_aux(), recorder.rows().len()),
@@ -204,19 +233,17 @@ pub(crate) fn prove_outer(
         gamma: to_e(gamma),
         value: verifier::E::ZERO,
     };
-    let (row_entries, _) = row_weights(&recorder, shape, &rows);
-    let mask_entries = mask_weights(
+    let mask = MaskClaim {
+        weight: mask_weight(&r),
+        value: verifier::E::ZERO,
+    };
+    Outer {
         shape,
-        &MaskClaim {
-            weight: mask_weight(&r),
-            value: verifier::E::ZERO,
-        },
-    );
-    pcs::open_dense(
-        ps,
-        committed,
-        &[word_weights(&row_entries), word_weights(&mask_entries)],
-    );
+        recorder,
+        values,
+        rows,
+        mask,
+    }
 }
 
 #[cfg(test)]

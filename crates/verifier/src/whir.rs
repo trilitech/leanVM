@@ -287,17 +287,6 @@ struct GluedClaim {
     weight_at: WeightAt,
 }
 
-/// How a zk-mode opening runs (`doc/zk-mode.md`, "The stack's opening in zk mode").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ZkOpening {
-    /// Level 0's lanes are padded, and its lane-fold tables, high part and `padfold` are sent under keys: the stack's
-    /// opening, its target a node.
-    Hidden,
-    /// Level 0's lanes are padded and everything is sent in the clear: the key commitment's opening, its claims
-    /// public.
-    Clear,
-}
-
 /// Verify the base-field multilevel opening with a one-point terminal check.
 ///
 /// A level's rounds fold its lanes by the affine combiner `G + (alpha + beta X) F` of \[CWYZ26\],
@@ -309,8 +298,8 @@ pub(crate) enum ZkOpening {
 ///
 /// In zk mode (`zk`), level 0's lanes are padded (`doc/zk-mode.md`, "Commit"): right after level 0's fold rounds
 /// the prover sends the paddings folded as the lanes are, and each level-0 row also takes the padding's share off.
-/// The claim is a [`Value`]: in a hidden opening it is a node from the target on, through every level, and the
-/// terminal check is a row of the record.
+/// Every message is in the clear: the zk stack's layout masks them (`doc/zk-mode.md`, "The one-key stack"). The claim
+/// is a [`Value`], so that a plain walk may carry it over any arithmetic.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_whir<V: Value>(
     transcript: &mut Transcript,
@@ -320,17 +309,16 @@ pub fn verify_whir<V: Value>(
     target: V,
     root: Digest,
     evaluate_basis: &dyn Fn(&[E]) -> E,
-    zk: Option<ZkOpening>,
+    zk: bool,
 ) -> Result<(), VerifierError> {
-    let config = if zk.is_some() {
+    let config = if zk {
         derive_zk_config(log_n, log_inv_rate)?
     } else {
         derive_config(log_n, log_inv_rate)?
     };
     let levels = config.folds.len();
     // A zk-mode level 0 is never the final level: its folded lane would be sent whole.
-    require(zk.is_none() || levels > 1, VerifierError::WhirShape)?;
-    let hide = zk == Some(ZkOpening::Hidden);
+    require(!zk || levels > 1, VerifierError::WhirShape)?;
 
     let mut claim = target;
     let mut alphas: Vec<E> = Vec::new();
@@ -338,9 +326,6 @@ pub fn verify_whir<V: Value>(
     let mut current_root = root;
 
     for (level, (&fold_count, &level_rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
-        // A hidden opening's level-0 messages are sent under keys (`doc/zk-mode.md`, "The stack's opening").
-        let hidden = hide && level == 0;
-        transcript.set_hiding(hidden);
         let mut rounds = Vec::with_capacity(fold_count);
         for _ in 0..fold_count {
             let table: Vec<V> = transcript.next_values(4)?;
@@ -359,7 +344,6 @@ pub fn verify_whir<V: Value>(
         } else {
             Vec::new()
         };
-        transcript.set_hiding(false);
 
         let mu = log_n - alphas.len();
         let final_level = level == levels - 1;
@@ -369,11 +353,7 @@ pub fn verify_whir<V: Value>(
         // level a folded E one, two words per lane.
         // A level-0 leaf is its row behind the zero words of the lanes the commitment leaves out.
         // A zk-mode level-0 row is its salt, then the lanes (`doc/zk-mode.md`, "The salts").
-        let salt = if zk.is_some() && level == 0 {
-            crate::zk::SALT_WORDS
-        } else {
-            0
-        };
+        let salt = if zk && level == 0 { crate::zk::SALT_WORDS } else { 0 };
         let leaf_words = if level == 0 {
             salt + (1 << fold_count)
         } else {
@@ -429,9 +409,7 @@ pub fn verify_whir<V: Value>(
 
         let halves = transcript.next_scalars(2)?;
         let next_root = Digest::from_halves(halves[0], halves[1]);
-        transcript.set_hiding(hidden);
         let high: Vec<V> = transcript.next_values(fold_count)?;
-        transcript.set_hiding(false);
         let (ood_weight, ood_value) = crate::read_ood(transcript, mu, OOD_GRINDING_BITS)?;
         // The queries and lambda, one message.
         transcript.grind_check(QUERY_GRINDING_BITS)?;

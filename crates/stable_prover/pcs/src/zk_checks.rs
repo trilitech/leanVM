@@ -16,14 +16,19 @@ pub const MAX_ZK_ATTEMPTS: usize = 8;
 
 const LANES: usize = 1 << INITIAL_FOLDING_FACTOR;
 
-/// The key opening's check (Lemma K3) on the uniform lanes' kernel vectors below this coefficient.
-pub(crate) const KEY_CHECK_DEGREE: usize = 32;
+/// The zk opening's check (Lemma K'3) on the uniform lanes' kernel vectors below this coefficient.
+pub(crate) const ZK_CHECK_DEGREE: usize = 32;
 
-/// The weight's coefficients that check reads: a vector below [`KEY_CHECK_DEGREE`] reaches six more in the rounds.
-pub(crate) const KEY_CHECK_WEIGHT_COEFFICIENTS: usize = KEY_CHECK_DEGREE + INITIAL_FOLDING_FACTOR + 2;
+/// The weight's coefficients that check reads: a vector below [`ZK_CHECK_DEGREE`] reaches six more in the rounds.
+pub(crate) const ZK_CHECK_WEIGHT_COEFFICIENTS: usize = ZK_CHECK_DEGREE + INITIAL_FOLDING_FACTOR + 2;
 
-/// The key commitment's uniform lanes (`verifier::zk::zk_key_stack`).
-const KEY_UNIFORM_LANES: [usize; 5] = [0, 1, 2, 3, verifier::zk::KEY_LAST_LANE];
+/// The zk stack's uniform lanes.
+const UNIFORM_LANES: [usize; 8] = verifier::zk::UNIFORM_LANES;
+
+/// The `K`-rank of (tables, group claim's value, OOD answer) on the kernel of the folded lane: the six rounds' tables
+/// (48 words), the two values (4), less the one `E` relation the kernel imposes, the claim after the last round being
+/// zero (2).
+pub(crate) const ZK_KERNEL_RANK: usize = 8 * INITIAL_FOLDING_FACTOR + 4 - 2;
 
 fn in_k(x: F128) -> bool {
     x.c1 == 0
@@ -167,82 +172,46 @@ pub(crate) fn folded_columns(lanes: &[usize], t: usize, challenges: &[FoldChalle
     columns
 }
 
-/// Lemma L (i) and the roots in Lemmas K1 and K3: every round's factor `alpha_k + beta_k X` has its root
-/// `alpha_k / beta_k` outside `K`, so outside every domain and `alpha_k != 0`.
+/// Every round's factor `alpha_k + beta_k X` has its root `alpha_k / beta_k` outside `K`, so outside every domain and
+/// `alpha_k != 0` (Lemmas K'1 and K'3).
 pub(crate) fn fold_roots_outside_k(challenges: &[FoldChallenges]) -> bool {
     (challenges.iter()).all(|ch| ch.beta != F128::ZERO && !in_k(ch.alpha * ch.beta.inv()))
 }
 
-/// Lemma L (ii): the `y`-part of round 1's factor, `Im(alpha_1) + Im(beta_1) X`, is nonzero with no root in
-/// `V_kappa = {0, ..., 2^kappa - 1}`, so it is a unit modulo `What_kappa`.
-pub(crate) fn low_part_onto(challenges: &[FoldChallenges], kappa: usize) -> bool {
-    let (a, b) = (F64(challenges[0].alpha.c1), F64(challenges[0].beta.c1));
-    if b == F64::ZERO {
-        a != F64::ZERO
-    } else {
-        (a * b.inv()).0 >> kappa != 0
-    }
-}
-
-/// Lemma L's OOD term: a nonzero `s` of degree below 4 on the random group `group..group + 4` with a zero folded
-/// lane, and its copy `What_2 s` (moved up by 4), have OOD answers `A` and `r_2 A`; the check is `A != 0` and
-/// `r_2` outside `K`, so the OOD answer has `K`-rank 2 on the kernel.
-pub(crate) fn stack_ood_masked(challenges: &[FoldChallenges], kappa: usize, group: usize, z0: &[F128]) -> bool {
-    let lanes = [group, group + 1, group + 2, group + 3];
-    let kernel = nullspace(&folded_columns(&lanes, 4, challenges));
-    let Some(s) = kernel.first() else {
-        return false;
-    };
-    let ood = |shift: usize| {
-        (s.iter().enumerate())
-            .map(|(n, &x)| eq_at(z0, (lanes[n / 4] << kappa) + n % 4 + shift).mul_base(x))
-            .fold(F128::ZERO, |a, b| a + b)
-    };
-    let (a, b) = (ood(0), ood(4));
-    a != F128::ZERO && !in_k(b * a.inv())
-}
-
-/// Every check of the stack's opening (Lemma L): after level 0's rounds, at the group's lane `group` and the OOD
-/// point `z0`.
-pub(crate) fn stack_opening_ok(challenges: &[FoldChallenges], kappa: usize, group: usize, z0: &[F128]) -> bool {
-    fold_roots_outside_k(challenges)
-        && low_part_onto(challenges, kappa)
-        && stack_ood_masked(challenges, kappa, group, z0)
-}
-
-/// Every check of the key commitment's opening (Lemmas K1 to K3): `weight` the batched weight lane-interleaved over
-/// its first [`KEY_CHECK_WEIGHT_COEFFICIENTS`] coefficients, `ood_point` the key commitment's OOD point (the whole
-/// stack) and `group_point` its group claim's (lanes 0 to 3).
-pub(crate) fn key_opening_ok(
+/// Every check of the zk stack's opening (`doc/zk-mode.md`, Lemmas K'1 to K'3): `weight` the batched weight
+/// lane-interleaved over its first [`ZK_CHECK_WEIGHT_COEFFICIENTS`] coefficients, `ood_point` the stack's OOD point
+/// and `group` its group claim.
+pub(crate) fn zk_opening_ok(
     challenges: &[FoldChallenges],
     kappa: usize,
     weight: &[F128],
     ood_point: &[F128],
-    group_point: &[F128],
+    group: &crate::stack_open::GroupClaim,
 ) -> bool {
     if !fold_roots_outside_k(challenges) {
         return false;
     }
-    // K1 and K2's base cases: degree below 2 onto the 9-word target, all eight lanes and the uniform five.
-    let committed: Vec<usize> = (0..=verifier::zk::KEY_LAST_LANE).collect();
-    if rank(folded_columns(&committed, 2, challenges)) != 9
-        || rank(folded_columns(&KEY_UNIFORM_LANES, 2, challenges)) != 9
+    // K'1 and K'2's base cases: every lane's words below coefficient 2 fold onto the 15-word target (degree 7, the top
+    // coefficient in `K prod beta`), and the uniform lanes' below 3 onto the 17-word one.
+    let committed: Vec<usize> = (0..LANES).collect();
+    if rank(folded_columns(&committed, 2, challenges)) != 15
+        || rank(folded_columns(&UNIFORM_LANES, 3, challenges)) != 17
     {
         return false;
     }
-    // K3: on the uniform lanes' kernel vectors below `KEY_CHECK_DEGREE`, the tables, `mu` and the OOD answer reach
-    // rank 26, the most the kernel allows. Each word's folded lane and (tables, `mu`, OOD) once; the kernel vectors'
-    // are their combinations.
-    let t = KEY_CHECK_DEGREE;
-    let len = KEY_CHECK_WEIGHT_COEFFICIENTS * LANES;
+    // K'3: on the uniform lanes' kernel vectors below `ZK_CHECK_DEGREE`, the tables, the group claim's value and the
+    // OOD answer reach rank `ZK_KERNEL_RANK`, the most the kernel allows. Each word's folded lane and (tables, group
+    // value, OOD) once; the kernel vectors' are their combinations.
+    let t = ZK_CHECK_DEGREE;
+    let len = ZK_CHECK_WEIGHT_COEFFICIENTS * LANES;
     assert_eq!(weight.len(), len, "the weight's low coefficients");
-    let units: Vec<(Vec<F64>, Vec<F128>)> = parallel::map_collect(KEY_UNIFORM_LANES.len() * t, |n| {
-        let (u, c) = (KEY_UNIFORM_LANES[n / t], n % t);
+    let units: Vec<(Vec<F64>, Vec<F128>)> = parallel::map_collect(UNIFORM_LANES.len() * t, |n| {
+        let (u, c) = (UNIFORM_LANES[n / t], n % t);
         let mut f = vec![F128::ZERO; len];
         f[c * LANES + u] = F128::ONE;
         let (mut shown, folded) = level0(f, weight, challenges);
         let index = (u << kappa) + c;
-        shown.push(if u < 4 { eq_at(group_point, index) } else { F128::ZERO });
+        shown.push(group.scales[n / t] * eq_at(&group.point, c));
         shown.push(eq_at(ood_point, index));
         (limbs(&folded), shown)
     });
@@ -261,7 +230,7 @@ pub(crate) fn key_opening_ok(
             limbs(&total)
         })
         .collect();
-    rank(shown) == 26
+    rank(shown) == ZK_KERNEL_RANK
 }
 
 #[cfg(feature = "test-hooks")]
@@ -282,7 +251,7 @@ pub(crate) fn note_rejection() {
     REJECTED.set(REJECTED.get() + 1);
 }
 
-/// Test only (feature `test-hooks`): the next `n` zk-mode stack openings on this thread fail their check.
+/// Test only (feature `test-hooks`): the next `n` zk-mode openings on this thread fail their check.
 #[cfg(feature = "test-hooks")]
 pub fn force_rejections(n: usize) {
     FORCED.set(n);

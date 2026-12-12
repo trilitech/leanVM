@@ -1,15 +1,15 @@
 //! A zk-mode proof's verification (`doc/zk-mode.md`, stages 2 and 3): the walk over [`Sym`] that records the checks on
-//! the hidden scalars, the auxiliary values, the outer Spartan over the record, and the key commitment's opening.
+//! the hidden scalars, the auxiliary values, the outer Spartan over the record, and the zk stack's one opening, of
+//! the data's claims and the key vector's together.
 
 use super::record::{Keys, Recorder, Sym, record};
 use super::spartan::{self, MaskClaim, RowClaim, log_rows, mask_len};
-use super::{ZkStack, zk_fiat_shamir_iv, zk_key_stack};
+use super::{ZkStack, zk_fiat_shamir_iv};
 use crate::field::E;
 use crate::hash::Digest;
 use crate::multilinear::eq_kernel;
 use crate::transcript::Transcript;
-use crate::whir::{INITIAL_FOLDING_FACTOR, OOD_GRINDING_BITS};
-use crate::{Bytecode, StackClaim, Summary, VerifierError, read_ood, require, verify_stacked_opening, walk_core};
+use crate::{Bytecode, StackClaim, Summary, VerifierError, require, verify_zk_opening, walk_core};
 
 /// The outer proof's dummy operands: two rows `z_0 z_1 = z_2`, `z_3 z_4 = z_5`.
 pub const DUMMIES: usize = 6;
@@ -17,8 +17,8 @@ pub const DUMMIES: usize = 6;
 /// The `E` element whose `K`-coordinate is a key's high word: `y`, with `E = K + K y`.
 const Y: E = E::new(0, 1);
 
-/// The record's counts, which fix the key commitment's layout. The proof announces them after the stack's OOD
-/// answer, and the verifier's own walk must find the same.
+/// The record's counts, which fix the key vector's length and so the zk stack. The proof announces them before the
+/// stack's commitment, and the verifier's own walk must find the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyShape {
     pub hidden: usize,
@@ -50,29 +50,31 @@ impl KeyShape {
     pub fn entries(&self) -> usize {
         self.keys_at() + self.hidden + self.aux
     }
+}
 
-    /// The key vector's words, two per entry, low word first, as the key commitment's stack (`zk_key_stack`).
-    pub fn stack(&self, log_inv_rate: usize) -> Option<ZkStack> {
-        zk_key_stack(2 * self.entries(), log_inv_rate)
+/// What a zk-mode walk reads and leaves for the opening: the counts and the stack they fix, read before the
+/// stack's commitment, and the stack's root and claims, which the walk defers to the opening after the outer proof.
+pub struct KeySection<V> {
+    pub shape: KeyShape,
+    pub stack: Option<ZkStack>,
+    root: Option<Digest>,
+    claims: Vec<StackClaim<'static, V>>,
+}
+
+impl<V> Default for KeySection<V> {
+    fn default() -> Self {
+        Self {
+            shape: KeyShape::default(),
+            stack: None,
+            root: None,
+            claims: Vec::new(),
+        }
     }
 }
 
-/// What the walk reads of the key commitment, right after the stack's OOD answer: the shape, the root and its OOD
-/// sample.
-#[derive(Default)]
-pub struct KeySection {
-    pub shape: KeyShape,
-    stack: Option<ZkStack>,
-    root: Option<Digest>,
-    ood: Option<StackClaim<'static>>,
-}
-
-impl KeySection {
-    pub(crate) fn read_commitment(
-        &mut self,
-        transcript: &mut Transcript,
-        log_inv_rate: usize,
-    ) -> Result<(), VerifierError> {
+impl<V> KeySection<V> {
+    /// The record's counts, right after the announced sizes.
+    pub(crate) fn read_counts(&mut self, transcript: &mut Transcript) -> Result<KeyShape, VerifierError> {
         let counts = transcript.next_scalars(3)?;
         require(
             counts.iter().all(|count| count.c1 == 0 && count.c0 < 1 << 32),
@@ -83,29 +85,35 @@ impl KeySection {
             aux: counts[1].c0 as usize,
             rows: counts[2].c0 as usize,
         };
-        let stack = self.shape.stack(log_inv_rate).ok_or(VerifierError::ZkShape)?;
-        let halves = transcript.next_scalars(2)?;
-        self.root = Some(Digest::from_halves(halves[0], halves[1]));
-        self.ood = Some(read_ood(transcript, stack.stack_log, OOD_GRINDING_BITS)?);
-        self.stack = Some(stack);
-        Ok(())
+        Ok(self.shape)
+    }
+
+    /// The stack's root and its claims, in the plain order (the ring switch's, the point claims, the OOD claim).
+    pub(crate) fn defer(&mut self, root: Digest, claims: Vec<StackClaim<'static, V>>) {
+        self.root = Some(root);
+        self.claims = claims;
     }
 }
 
-/// The weight of `entries`' linear claim on the key vector, at a point of its stack: entry `e` holds words `2e` and
-/// `2e + 1` of the key words, which start at the stack's data lane, its value `w_0 + y w_1`.
+/// The weight of `entries`' linear claim on the key vector, at a point of the zk stack: entry `e` holds words `2e`
+/// and `2e + 1` of the key block, its value `w_0 + y w_1`. The block lies in one lane or an aligned run of lanes, so
+/// the lane's `eq` and the word's split in two tables of the low variables.
 fn entry_weight(entries: &[E], stack: &ZkStack, point: &[E]) -> E {
-    let lane_vars = stack.stack_log - INITIAL_FOLDING_FACTOR;
+    let lane_vars = stack.lane_vars();
     let (low, lane) = point.split_at(lane_vars);
     let eq_lanes = eq_kernel(lane);
-    let eq_low = eq_kernel(low);
+    let half = lane_vars / 2;
+    let (eq_lo, eq_hi) = (eq_kernel(&low[..half]), eq_kernel(&low[half..]));
     let at = |word: usize| {
-        let index = (stack.data_lane() << lane_vars) + word;
-        eq_lanes[index >> lane_vars] * eq_low[index & ((1 << lane_vars) - 1)]
+        let index = stack.keys_offset + word;
+        let low = index & ((1 << lane_vars) - 1);
+        eq_lanes[index >> lane_vars] * eq_hi[low >> half] * eq_lo[low & ((1 << half) - 1)]
     };
     let mut total = E::ZERO;
     for (e, &weight) in entries.iter().enumerate() {
-        total += weight * (at(2 * e) + Y * at(2 * e + 1));
+        if weight != E::ZERO {
+            total += weight * (at(2 * e) + Y * at(2 * e + 1));
+        }
     }
     total
 }
@@ -145,6 +153,59 @@ pub fn mask_weights(shape: KeyShape, claim: &MaskClaim) -> Vec<E> {
     weights
 }
 
+/// The key vector's part of the zk opening's batched claim: `values` the data claims' values in their order, the
+/// first `scales` theirs, then the row claim's and the mask claim's. A data claim's value is a node, a constant plus
+/// keys (`Recorder::pull_back`), so its claim, moved to the merged stack, takes those keys' weights and the constant
+/// for its value; the row and mask claims are on the keys alone. Returns each entry's weight and the batched value
+/// they add, one pull-back for every claim.
+pub fn opening_keys(
+    recorder: &Recorder,
+    shape: KeyShape,
+    values: &[Sym],
+    scales: &[E],
+    rows: &RowClaim,
+    mask: &MaskClaim,
+) -> (Vec<E>, E) {
+    let (data, keys) = scales.split_at(values.len());
+    let (row_scale, mask_scale) = (keys[0], keys[1]);
+    let mut nodes = vec![E::ZERO; recorder.n_nodes()];
+    let mut value = E::ZERO;
+    for (&sym, &scale) in values.iter().zip(data) {
+        match sym {
+            Sym::Const(constant) => value += scale * constant,
+            Sym::Node(node) => nodes[node as usize] += scale,
+        }
+    }
+    let eq = eq_kernel(&rows.point);
+    let sides = [E::ONE, rows.gamma, rows.gamma * rows.gamma].map(|side| side * row_scale);
+    for (row, &e) in recorder.rows().iter().zip(&eq) {
+        for (&sym, &side) in row.iter().zip(&sides) {
+            match sym {
+                Sym::Const(constant) => value += e * side * constant,
+                Sym::Node(node) => nodes[node as usize] += e * side,
+            }
+        }
+    }
+    let ([dummies, hidden, aux], pulled) = recorder.pull_back(nodes);
+    value += pulled + row_scale * rows.value + mask_scale * mask.value;
+    let mut weights = vec![E::ZERO; shape.entries()];
+    for (weight, &key) in weights.iter_mut().zip(&dummies) {
+        *weight += key;
+    }
+    for (dummy_row, &e) in eq[shape.rows..shape.n_rows()].iter().enumerate() {
+        for (side, &scale) in sides.iter().enumerate() {
+            weights[3 * dummy_row + side] += e * scale;
+        }
+    }
+    for (weight, &w) in weights[shape.mask_at()..].iter_mut().zip(&mask.weight) {
+        *weight += mask_scale * w;
+    }
+    for (weight, key) in weights[shape.keys_at()..].iter_mut().zip(hidden.into_iter().chain(aux)) {
+        *weight += key;
+    }
+    (weights, value)
+}
+
 /// Verify a zk-mode proof.
 pub fn verify(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Result<Summary, VerifierError> {
     let iv = Digest(zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0));
@@ -165,36 +226,25 @@ pub fn verify(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Res
         recorder.set_aux_sent(j, sent);
     }
     let (rows, mask) = spartan::verify(&mut transcript, shape.n_rows())?;
-    let (row_weights, constant) = row_weights(&recorder, shape, &rows);
-    let mask_weights = mask_weights(shape, &mask);
-    let (stack, root, ood) = (
-        section.stack.expect("read with the commitment"),
-        section.root.expect("read with the commitment"),
-        section.ood.take().expect("read with the commitment"),
-    );
-    let claims: Vec<StackClaim> = vec![
-        (
-            Box::new(move |x| entry_weight(&row_weights, &stack, x)),
-            rows.value + constant,
-        ),
-        (Box::new(move |x| entry_weight(&mask_weights, &stack, x)), mask.value),
-        ood,
-    ];
-    verify_stacked_opening::<E>(
-        &mut transcript,
-        root,
-        stack.stack_log,
-        stack.lanes(),
-        walked.log_inv_rate,
-        claims,
-        Some(&stack),
-    )?;
+    // The one opening: the data's claims, their values moved onto the keys, then the row and mask claims on the keys.
+    let stack = section.stack.take().expect("read with the counts");
+    let root = section.root.expect("deferred by the walk");
+    let (weights, values): (Vec<_>, Vec<Sym>) = std::mem::take(&mut section.claims).into_iter().unzip();
+    let none = || Box::new(|_: &[E]| E::ZERO) as Box<dyn Fn(&[E]) -> E>;
+    let claims: Vec<StackClaim> = (weights.into_iter().map(|weight| (weight, E::ZERO)))
+        .chain([(none(), E::ZERO), (none(), E::ZERO)])
+        .collect();
+    let keys_stack = stack.clone();
+    verify_zk_opening(&mut transcript, root, &stack, walked.log_inv_rate, claims, |scales| {
+        let (entries, value) = opening_keys(&recorder, shape, &values, &scales[..values.len() + 2], &rows, &mask);
+        (value, Box::new(move |x| entry_weight(&entries, &keys_stack, x)))
+    })?;
     let read = transcript.finish()?;
     Ok(walked.summary(read))
 }
 
-/// A prover's count of the record, before it commits its keys: the zk-mode walk over `prefix` (the proof up to the
-/// stack's OOD answer, which fixes the shape) then zeros. The record depends on the shape alone.
+/// A prover's count of the record, before it commits: the zk-mode walk over `prefix` (the proof up to the announced
+/// sizes, which fix the shape) then zeros. The record depends on the shape alone.
 pub fn dry_shape(bytecode: &Bytecode, public_input: &[u8; 32], prefix: &[u8]) -> Result<KeyShape, VerifierError> {
     let iv = Digest(zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0));
     let mut transcript = Transcript::dry(prefix, iv, Digest(*public_input));
@@ -210,14 +260,14 @@ pub fn dry_shape(bytecode: &Bytecode, public_input: &[u8; 32], prefix: &[u8]) ->
     })
 }
 
-/// A prover's record of its own proof `prefix`, up to the stack's opening and the bytecode's claim, with its `keys`:
-/// every node's value, the auxiliary values among them.
+/// A prover's record of its own proof `prefix`, up to the bytecode's claim, with its `keys`: every node's value, the
+/// auxiliary values among them, and the stack's claims' values, in their order.
 pub fn prover_record(
     bytecode: &Bytecode,
     public_input: &[u8; 32],
     prefix: &[u8],
     keys: Keys,
-) -> Result<Recorder, VerifierError> {
+) -> Result<(Recorder, Vec<Sym>), VerifierError> {
     let iv = Digest(zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0));
     let mut transcript = Transcript::new(prefix, iv, Digest(*public_input), true);
     let mut section = KeySection::default();
@@ -225,5 +275,5 @@ pub fn prover_record(
         walk_core::<Sym>(bytecode, Digest(*public_input), &mut transcript, Some(&mut section))
     });
     walked?;
-    Ok(recorder)
+    Ok((recorder, section.claims.into_iter().map(|(_, value)| value).collect()))
 }

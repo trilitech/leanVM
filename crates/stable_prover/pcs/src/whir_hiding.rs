@@ -56,6 +56,8 @@ pub(super) struct Model {
     pub(super) public_claims: bool,
     /// The group claim's aligned slice, `(first lane, log2 lanes)`.
     pub(super) group_claim: Option<(usize, usize)>,
+    /// Instead, a group claim on these lanes: `eq(p, .)` on each lane's words, times a random scalar per lane.
+    pub(super) group_lanes: Option<Vec<usize>>,
     pub(super) reveal: Reveal,
     /// Coefficients of each committed lane's padding.
     pub(super) npad: usize,
@@ -87,9 +89,25 @@ impl Model {
                     .collect()
             })
             .collect();
-        let group = self.group_claim.map(|(first, log)| {
-            let p: Vec<F128> = (0..kappa + log).map(|_| e()).collect();
-            (first * lane, eq_table(&p))
+        let lanes_group = self.group_lanes.as_ref().map(|lanes| {
+            let eq = eq_table(&(0..kappa).map(|_| e()).collect::<Vec<_>>());
+            let scale: Vec<F128> = (0..LANES).map(|_| e()).collect();
+            let weight: Vec<F128> = (0..words)
+                .map(|i| {
+                    if lanes.contains(&(i / lane)) {
+                        scale[i / lane] * eq[i % lane]
+                    } else {
+                        F128::ZERO
+                    }
+                })
+                .collect();
+            (0, weight)
+        });
+        let group = lanes_group.or_else(|| {
+            self.group_claim.map(|(first, log)| {
+                let p: Vec<F128> = (0..kappa + log).map(|_| e()).collect();
+                (first * lane, eq_table(&p))
+            })
         });
         let lambdas: Vec<F128> = (0..self.data_claims + 2).map(|_| e()).collect();
         let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
@@ -251,8 +269,23 @@ impl Model {
     }
 }
 
-/// The main stack as built at this size: data lanes `0..d`, zero lanes up to the group at `4 ceil(d / 4)`.
-pub(super) fn main_roles(d: usize) -> [Role; LANES] {
+/// The zk stack's lanes (`verifier::zk::zk_stack`): its uniform lanes, `d` lanes of data (the plain stack's and the
+/// key vector's, both secret) in the lowest lanes they leave, every other lane zero. Every lane is committed.
+pub(super) fn zk_roles(d: usize) -> [Role; LANES] {
+    let mut roles = [Role::Zero; LANES];
+    for lane in verifier::zk::UNIFORM_LANES {
+        roles[lane] = Role::Random;
+    }
+    let free: Vec<usize> = (0..LANES).filter(|&l| roles[l] == Role::Zero).take(d).collect();
+    for lane in free {
+        roles[lane] = Role::Data;
+    }
+    roles
+}
+
+/// The stack as the two-commitment design laid it out: data lanes `0..d`, zero lanes up to the group at
+/// `4 ceil(d / 4)`, the lanes past it absent.
+fn two_commitment_roles(d: usize) -> [Role; LANES] {
     let g = d.next_multiple_of(4);
     std::array::from_fn(|l| match l {
         l if l < d => Role::Data,
@@ -262,23 +295,100 @@ pub(super) fn main_roles(d: usize) -> [Role; LANES] {
     })
 }
 
-/// The key commitment's lanes (`verifier::zk::zk_key_stack`): uniform lanes 0 to 3 and 7, the key vector's `d`
-/// lanes from lane 4, zero up to lane 7.
-fn key_roles(d: usize) -> [Role; LANES] {
-    std::array::from_fn(|l| match l {
-        0..4 | verifier::zk::KEY_LAST_LANE => Role::Random,
-        l if (4..4 + d).contains(&l) => Role::Data,
-        l if verifier::zk::KEY_DATA_LANES.contains(&l) => Role::Zero,
-        _ => Role::Absent,
-    })
+const EVERYTHING: Reveal = Reveal {
+    tables: true,
+    low: true,
+    high: true,
+    mu: true,
+    ood: true,
+    rows: 4,
+    padfold: true,
+};
+
+/// The opening in the clear, its claims' values public, with a group claim on `group` lanes (the zk stack's: on
+/// every uniform lane) or on an aligned slice (`slice`, the two-commitment design's).
+fn clear_model(kappa: usize, roles: [Role; LANES], group: Option<Vec<usize>>, slice: Option<(usize, usize)>) -> Model {
+    Model {
+        kappa,
+        roles,
+        data_claims: 3,
+        public_claims: true,
+        group_claim: slice,
+        group_lanes: group,
+        reveal: EVERYTHING,
+        npad: 6,
+    }
 }
 
-/// The stack's opening reveals at level 0 only the folded lane's low part (the next level's message, which every
-/// later message is a function of), the OOD answer and the opened rows: its tables, high part and `padfold` go under
-/// keys, and there is no group claim. Jointly, with the rows of every committed lane, they reveal nothing of the
-/// data, at every data lane count the layout admits. Revealing the high part as well, as `3193114e28` did, leaks.
+fn uniform() -> Option<Vec<usize>> {
+    Some(verifier::zk::UNIFORM_LANES.to_vec())
+}
+
+/// The zk stack's opening sends every level-0 message in the clear, its claims' values public (the data claims'
+/// moved onto the keys, `doc/zk-mode.md`, "The one-key opening"). With its uniform lanes and its group claim, the
+/// tables, the folded lane (low and high), the group claim's value, the OOD answer, the opened rows and `padfold`,
+/// jointly, reveal nothing of the data and the keys past the claims' values, at every data lane count the layout
+/// admits.
 #[test]
-fn the_stack_opening_reveals_nothing_of_the_data_at_level_0() {
+fn the_zk_opening_reveals_nothing_past_its_claims() {
+    let mut rng = StdRng::seed_from_u64(0x4E7);
+    for d in 1..=LANES - verifier::zk::UNIFORM_LANES.len() {
+        assert_eq!(
+            clear_model(4, zk_roles(d), uniform(), None).leak(&mut rng),
+            0,
+            "kappa 4, {d} data lanes"
+        );
+    }
+    for d in [1usize, 13, 40, 56] {
+        assert_eq!(
+            clear_model(5, zk_roles(d), uniform(), None).leak(&mut rng),
+            0,
+            "kappa 5, {d} data lanes"
+        );
+    }
+}
+
+/// Each part of the layout is needed: without the group claim, with it on lanes `0..4` only (the key commitment's),
+/// with the late lanes in one quad, with two late lanes, or with the group after the data as the two-commitment
+/// stack had it, the clear opening leaks.
+#[test]
+fn the_zk_opening_needs_each_part_of_its_layout() {
+    let mut rng = StdRng::seed_from_u64(0xB17);
+    let mut leaks = |roles: [Role; LANES], group: Option<Vec<usize>>, slice: Option<(usize, usize)>| {
+        clear_model(4, roles, group, slice).leak(&mut rng) > 0
+    };
+    for d in [13usize, 40] {
+        assert!(leaks(zk_roles(d), None, None), "no group claim, {d} lanes");
+        let mut one_quad = zk_roles(d);
+        for lane in [51, 55, 59] {
+            one_quad[lane] = Role::Zero;
+        }
+        for lane in [60, 61, 62] {
+            one_quad[lane] = Role::Random;
+        }
+        let one_quad_group = Some(vec![0, 1, 2, 3, 60, 61, 62, 63]);
+        assert!(leaks(one_quad, one_quad_group, None), "one quad, {d} lanes");
+        let g = d.next_multiple_of(4);
+        assert!(
+            leaks(two_commitment_roles(d), Some((g..g + 4).collect()), None),
+            "the two-commitment layout, {d} lanes"
+        );
+    }
+    // The group claim on lanes `0..4` alone leaves the late lanes only the OOD claim's `eq` weight: it leaks while the
+    // data stays below lane 32, so that no claim of random weight reaches the upper half.
+    assert!(leaks(zk_roles(13), None, Some((0, 2))), "the group claim on 0..4");
+    // Two late lanes leak at every size; three do not in the model, and the layout keeps a fourth for margin.
+    let mut two = zk_roles(40);
+    for lane in [51, 55] {
+        two[lane] = Role::Zero;
+    }
+    assert!(leaks(two, Some(vec![0, 1, 2, 3, 59, 63]), None), "two late lanes");
+}
+
+/// The two-commitment design's stack opening, which hid its tables, high part and `padfold` under keys, revealed
+/// nothing in the model either; the high part in the clear leaked. Kept as the model's control.
+#[test]
+fn the_hidden_stack_opening_hid_its_data() {
     let mut rng = StdRng::seed_from_u64(0x5AC);
     let revealed = Reveal {
         low: true,
@@ -286,196 +396,140 @@ fn the_stack_opening_reveals_nothing_of_the_data_at_level_0() {
         rows: 4,
         ..Default::default()
     };
-    let model = |kappa: usize, d: usize, reveal: Reveal| Model {
-        kappa,
-        roles: main_roles(d),
+    let model = |d: usize, reveal: Reveal| Model {
+        kappa: 5,
+        roles: two_commitment_roles(d),
         data_claims: 2,
         public_claims: false,
         group_claim: None,
+        group_lanes: None,
         reveal,
         npad: 6,
     };
-    for kappa in [4usize, 5] {
-        for d in 1..=60 {
-            assert_eq!(
-                model(kappa, d, revealed).leak(&mut rng),
-                0,
-                "kappa {kappa}, {d} data lanes"
-            );
-        }
-    }
-    for d in [1usize, 7, 16, 33, 60] {
-        assert_eq!(model(6, d, revealed).leak(&mut rng), 0, "kappa 6, {d} data lanes");
+    for d in [1usize, 7, 33] {
+        assert_eq!(model(d, revealed).leak(&mut rng), 0, "{d} data lanes");
         let with_high = Reveal { high: true, ..revealed };
         assert!(
-            model(6, d, with_high).leak(&mut rng) > 0,
+            model(d, with_high).leak(&mut rng) > 0,
             "the high part leaks, {d} data lanes"
         );
     }
 }
 
-/// The key commitment's opening sends every level-0 message in the clear, its claims' values public. With its
-/// layout and its group claim, the tables, the folded lane (low and high), the group claim's value, the OOD answer,
-/// the opened rows and `padfold`, jointly, reveal nothing of the keys past the claims' values. Without the group
-/// claim the tables leak.
-#[test]
-fn the_key_opening_reveals_nothing_of_the_keys_past_its_claims() {
-    let mut rng = StdRng::seed_from_u64(0x4E7);
-    let everything = Reveal {
-        tables: true,
-        low: true,
-        high: true,
-        mu: true,
-        ood: true,
-        rows: 4,
-        padfold: true,
-    };
-    let model = |kappa: usize, d: usize, group_claim: Option<(usize, usize)>| Model {
-        kappa,
-        roles: key_roles(d),
-        data_claims: 2,
-        public_claims: true,
-        group_claim,
-        reveal: everything,
-        npad: 6,
-    };
-    for kappa in [4usize, 5, 6, 7] {
-        for d in 1..=verifier::zk::KEY_DATA_LANES.len() {
-            assert_eq!(
-                model(kappa, d, Some((0, 2))).leak(&mut rng),
-                0,
-                "kappa {kappa}, {d} key lanes"
-            );
-            assert!(
-                model(kappa, d, None).leak(&mut rng) > 0,
-                "no group claim, kappa {kappa}, {d} key lanes"
-            );
-        }
-    }
-}
-
-/// As `3193114e28` built it, the stack's opening revealed data: its tables, its high part and the group claim's
-/// value in the clear, with the group behind the data, leak at every size.
-#[test]
-fn the_stack_opening_as_first_built_leaks() {
-    let mut rng = StdRng::seed_from_u64(0xB17);
-    for d in [4usize, 12, 60] {
-        let model = Model {
-            kappa: 5,
-            roles: main_roles(d),
-            data_claims: 2,
-            public_claims: false,
-            group_claim: Some((d.next_multiple_of(4), 2)),
-            reveal: Reveal {
-                tables: true,
-                low: true,
-                high: true,
-                mu: true,
-                ood: true,
-                ..Default::default()
-            },
-            npad: 6,
-        };
-        assert!(model.leak(&mut rng) > 0, "{d} data lanes");
-    }
-}
-
-/// The key opening at a real size, on the kernel of its folded lane: what the tables, `mu` and the OOD answer show
-/// of the lanes' words of coefficient below `t` that the folded lane does not. Returns the rank of the uniform
-/// lanes' map onto the folded lane (at coefficients below `t`), the `K`-rank of (tables, `mu`, OOD) on the uniform
-/// lanes' kernel, and the same on the kernel of every committed lane with the claims' values zero.
-fn key_kernel_ranks(kappa: usize, t: usize, powers: bool, rng: &mut StdRng) -> (usize, usize, usize) {
+/// The zk opening at a real size, on the kernel of its folded lane: what the tables, the group claim's value and the
+/// OOD answer show of the lanes' words of coefficient below `t` that the folded lane does not. Returns the rank of the
+/// uniform lanes' map onto the folded lane, the `K`-rank of (tables, group value, OOD) on the uniform lanes' kernel,
+/// and the same on the kernel of every lane with the claims' values zero.
+fn zk_kernel_ranks(kappa: usize, t: usize, powers: bool, rng: &mut StdRng) -> (usize, usize, usize) {
     let mut e = || F128::from_limbs([rng.random(), rng.random()]);
-    let lane = 1usize << kappa;
-    let words = lane * LANES;
     let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
         .map(|_| FoldChallenges { alpha: e(), beta: e() })
         .collect();
-    let eq_z0 = eq_table(&(0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect::<Vec<_>>());
-    let eq_p = eq_table(&(0..kappa + 2).map(|_| e()).collect::<Vec<_>>());
-    let data = |i: usize| verifier::zk::KEY_DATA_LANES.contains(&(i / lane));
-    let claims: Vec<Vec<F128>> = (0..2)
-        .map(|_| (0..words).map(|i| if data(i) { e() } else { F128::ZERO }).collect())
-        .collect();
-    // The batching: the row, mask, OOD and group claims, by powers of one challenge or independently.
-    let lambda: Vec<F128> = if powers {
-        let l = e();
-        vec![F128::ONE, l, l * l, l * l * l]
-    } else {
-        (0..4).map(|_| e()).collect()
+    let len = (t + INITIAL_FOLDING_FACTOR + 2) * LANES;
+    let z0: Vec<F128> = (0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect();
+    let p: Vec<F128> = (0..kappa).map(|_| e()).collect();
+    let uniform = verifier::zk::UNIFORM_LANES;
+    let scales: Vec<F128> = (0..LANES).map(|_| e()).collect();
+    let group_at = |u: usize, c: usize| {
+        if uniform.contains(&u) {
+            scales[u] * crate::zk_checks::eq_at(&p, c)
+        } else {
+            F128::ZERO
+        }
     };
-    let weight: Vec<F128> = (0..words)
-        .map(|i| {
-            let group = if i < 4 * lane { eq_p[i] } else { F128::ZERO };
-            lambda[0] * claims[0][i] + lambda[1] * claims[1][i] + lambda[2] * eq_z0[i] + lambda[3] * group
+    let data = |u: usize| !uniform.contains(&u);
+    // Three claims of random weight on the data's low coefficients, lanes interleaved.
+    let claims: Vec<Vec<F128>> = (0..3)
+        .map(|_| {
+            (0..len)
+                .map(|j| if data(j % LANES) { e() } else { F128::ZERO })
+                .collect()
         })
         .collect();
-    let interleave =
-        |v: &dyn Fn(usize) -> F128| -> Vec<F128> { (0..words).map(|j| v(j % LANES * lane + j / LANES)).collect() };
-    let w = interleave(&|i| weight[i]);
-    let limbs = |v: &[F128]| v.iter().flat_map(|v| v.to_limbs().map(F64)).collect::<Vec<F64>>();
-
-    let folded = |lanes: &[usize]| folded_columns(lanes, t, &challenges);
-    // (tables, mu, OOD) and the claims' values of a combination of those words.
-    let shown = |lanes: &[usize], k: &[F64]| -> (Vec<F64>, Vec<F64>) {
-        let mut f = vec![F128::ZERO; words];
-        for (n, &x) in k.iter().enumerate() {
-            let (u, c) = (lanes[n / t], n % t);
-            f[c * LANES + u] = F128::from(x);
-        }
-        let stack = |i: usize| f[i % lane * LANES + i / lane];
-        let (tables, p) = level0(f.clone(), &w, &challenges);
-        assert!(p.iter().all(|&v| v == F128::ZERO), "a kernel vector");
-        let dot = |v: &[F128], n: usize| (0..n).map(|i| v[i] * stack(i)).fold(F128::ZERO, |a, b| a + b);
-        let mut out = tables;
-        out.push(dot(&eq_p, 4 * lane));
-        out.push(dot(&eq_z0, words));
-        (limbs(&out), limbs(&[dot(&claims[0], words), dot(&claims[1], words)]))
+    let lambda: Vec<F128> = if powers {
+        let l = e();
+        primitives::field::powers(l, 5)
+    } else {
+        (0..5).map(|_| e()).collect()
     };
-
-    let uniform = [0usize, 1, 2, 3, verifier::zk::KEY_LAST_LANE];
-    let columns = folded(&uniform);
-    let base = rank(columns.clone());
-    let random: Vec<Vec<F64>> = nullspace(&columns).iter().map(|k| shown(&uniform, k).0).collect();
-    // The last three rounds see lanes past 7 alone, zero: their tables vanish on the kernel.
-    assert!(random.iter().all(|v| v[24..48].iter().all(|&x| x == F64::ZERO)));
-    let committed: Vec<usize> = (0..=verifier::zk::KEY_LAST_LANE).collect();
-    let both: Vec<(Vec<F64>, Vec<F64>)> = nullspace(&folded(&committed))
-        .iter()
-        .map(|k| shown(&committed, k))
+    let eq_at = crate::zk_checks::eq_at;
+    let weight: Vec<F128> = (0..len)
+        .map(|j| {
+            let (c, u) = (j / LANES, j % LANES);
+            let index = (u << kappa) + c;
+            (claims.iter().zip(&lambda)).fold(
+                lambda[3] * eq_at(&z0, index) + lambda[4] * group_at(u, c),
+                |w, (c, &l)| w + l * c[j],
+            )
+        })
         .collect();
-    let with_claims = rank(both.iter().map(|(s, c)| [s.clone(), c.clone()].concat()).collect());
-    let claims_only = rank(both.iter().map(|(_, c)| c.clone()).collect());
-    (base, rank(random), with_claims - claims_only)
+    let limbs = |v: &[F128]| v.iter().flat_map(|v| v.to_limbs().map(F64)).collect::<Vec<F64>>();
+    let unit = |u: usize, c: usize| {
+        let mut f = vec![F128::ZERO; len];
+        f[c * LANES + u] = F128::ONE;
+        let (mut shown, folded) = level0(f, &weight, &challenges);
+        let index = (u << kappa) + c;
+        shown.push(group_at(u, c));
+        shown.push(eq_at(&z0, index));
+        let values: Vec<F128> = claims.iter().map(|w| w[c * LANES + u]).collect();
+        (limbs(&folded), shown, values)
+    };
+    let kernel = |lanes: &[usize]| {
+        let units: Vec<_> = (lanes.iter())
+            .flat_map(|&u| (0..t).map(move |c| (u, c)))
+            .map(|(u, c)| unit(u, c))
+            .collect();
+        let columns: Vec<Vec<F64>> = units.iter().map(|unit| unit.0.clone()).collect();
+        let base = rank(columns.clone());
+        let combos: Vec<(Vec<F64>, Vec<F64>)> = nullspace(&columns)
+            .iter()
+            .map(|k| {
+                let mut shown = vec![F128::ZERO; units[0].1.len()];
+                let mut values = vec![F128::ZERO; claims.len()];
+                for (&x, (_, s, v)) in k.iter().zip(&units).filter(|(x, _)| **x != F64::ZERO) {
+                    for (o, &w) in shown.iter_mut().zip(s).chain(values.iter_mut().zip(v)) {
+                        *o += w.mul_base(x);
+                    }
+                }
+                (limbs(&shown), limbs(&values))
+            })
+            .collect();
+        let with_claims = rank(combos.iter().map(|(s, v)| [s.clone(), v.clone()].concat()).collect());
+        let claims_only = rank(combos.iter().map(|(_, v)| v.clone()).collect());
+        (base, with_claims - claims_only)
+    };
+    let (base, random) = kernel(&uniform);
+    let (all_base, both) = kernel(&(0..LANES).collect::<Vec<_>>());
+    assert_eq!(base, all_base, "the uniform lanes reach every folded lane the lanes do");
+    (base, random, both)
 }
 
-/// The key opening at real sizes (`doc/zk-mode.md`, section 3.7, Lemma K): the uniform lanes' words below
-/// coefficient `t = 32` map onto every folded lane the layout admits (`2t + 5` words: degree `t + 5`, divisible by
-/// the last three rounds' factors, its top coefficient in `K prod beta`), and on the kernel of that map the tables,
-/// `mu` and the OOD answer reach rank 26, the most any kernel vector allows: on it the first three rounds leave lane
-/// 0 alone, zero, so the last three rounds' tables vanish (24 words), and the claim after round 3 is zero (2 words).
-/// The keys' words show no more: the leak is nothing.
+/// The zk opening at real sizes (`doc/zk-mode.md`, Lemma K'): the uniform lanes' words below coefficient `t = 32` map
+/// onto every folded lane (`2t + 11` words: degree `t + 5`, its top coefficient in `K prod beta`), and on the kernel
+/// of that map the tables, the group claim's value and the OOD answer reach rank 50, the most any kernel vector
+/// allows: 52 words less the claim after the last round, which the kernel makes zero. The data's and keys' words show
+/// no more: the leak is nothing.
 #[test]
-fn the_key_opening_hides_the_keys_at_real_sizes() {
+fn the_zk_opening_hides_at_real_sizes() {
     let mut rng = StdRng::seed_from_u64(0xA11);
     for kappa in [10usize, 12] {
         for powers in [true, false] {
-            let (base, random, both) = key_kernel_ranks(kappa, 32, powers, &mut rng);
-            eprintln!("kappa {kappa} powers {powers}: base {base}, uniform {random}, with keys {both}");
-            assert_eq!(base, 2 * 32 + 5);
-            assert_eq!(random, 26);
+            let (base, random, both) = zk_kernel_ranks(kappa, 32, powers, &mut rng);
+            eprintln!("kappa {kappa} powers {powers}: base {base}, uniform {random}, with data {both}");
+            assert_eq!(base, 2 * 32 + 11);
+            assert_eq!(random, crate::zk_checks::ZK_KERNEL_RANK);
             assert_eq!(both, random);
         }
     }
 }
 
-/// Lemma Pad's and Lemma K's base cases (`doc/zk-mode.md`, section 3.7), from which an induction on the degree
-/// gives every size: the paddings' words below coefficient 2 on the key stack's eight lanes fold onto all of the
-/// 9-word target (degree 4 after the common factor of the last three rounds, the top coefficient in
-/// `K beta_1 beta_2 beta_3`), and so do the five uniform lanes' words below coefficient 2 (the same target less the
-/// three key lanes: 9 words of 10). Each is the non-vanishing of a fixed minor, whatever `kappa`.
+/// Lemma K'1's and K'2's base cases (`doc/zk-mode.md`, section 4.13), from which an induction on the degree gives
+/// every size: the paddings' words below coefficient 2 on the 64 lanes fold onto all of the 15-word target (degree 7,
+/// the top coefficient in `K prod beta`), and the uniform lanes' words below coefficient 3 onto the 17-word one. Each
+/// is the non-vanishing of a fixed minor, whatever `kappa`; with only the group, or the group and one late lane, the
+/// uniform lanes fall short.
 #[test]
-fn the_key_stacks_base_cases_hold() {
+fn the_zk_stacks_base_cases_hold() {
     let mut rng = StdRng::seed_from_u64(0xBA5E);
     for _ in 0..20 {
         let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
@@ -484,54 +538,18 @@ fn the_key_stacks_base_cases_hold() {
                 beta: F128::from_limbs([rng.random(), rng.random()]),
             })
             .collect();
-        let all: Vec<usize> = (0..=verifier::zk::KEY_LAST_LANE).collect();
-        assert_eq!(rank(folded_columns(&all, 2, &challenges)), 9);
-        let uniform = [0usize, 1, 2, 3, verifier::zk::KEY_LAST_LANE];
-        assert_eq!(rank(folded_columns(&uniform, 2, &challenges)), 9);
+        let all: Vec<usize> = (0..LANES).collect();
+        assert_eq!(rank(folded_columns(&all, 2, &challenges)), 15);
+        assert_eq!(rank(folded_columns(&verifier::zk::UNIFORM_LANES, 3, &challenges)), 17);
+        assert!(rank(folded_columns(&[0, 1, 2, 3, 63], 3, &challenges)) < 17);
     }
 }
 
-/// Lemma L's OOD term (`doc/zk-mode.md`, section 3.7): a nonzero `s` on the stack's random group with a zero folded
-/// lane exists below coefficient 4, and its copies `What_j s` (the same words moved up by `2^j`, `2 <= j < kappa`)
-/// are in the kernel too, their OOD answers `z_j / (1 + z_j)` times `s`'s. So the OOD answer has `K`-rank 2 on the
-/// kernel unless `s`'s is zero or every ratio lies in `K`, which no random point does.
-#[test]
-fn the_stack_ood_answer_is_masked_on_the_kernel() {
-    let mut rng = StdRng::seed_from_u64(0x00D);
-    let mut e = || F128::from_limbs([rng.random(), rng.random()]);
-    let kappa = 10;
-    let lane = 1usize << kappa;
-    let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
-        .map(|_| FoldChallenges { alpha: e(), beta: e() })
-        .collect();
-    let eq_z0 = eq_table(&(0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect::<Vec<_>>());
-    for g in [0usize, 4, 20, 60] {
-        let group = [g, g + 1, g + 2, g + 3];
-        let kernel = nullspace(&folded_columns(&group, 4, &challenges));
-        assert!(!kernel.is_empty());
-        let s = &kernel[0];
-        let ood = |shift: usize| -> Vec<F64> {
-            let total = (s.iter().enumerate())
-                .map(|(n, &x)| eq_z0[group[n / 4] * lane + n % 4 + shift].mul_base(x))
-                .fold(F128::ZERO, |a, b| a + b);
-            total.to_limbs().map(F64).to_vec()
-        };
-        let answers: Vec<Vec<F64>> = std::iter::once(0).chain((2..kappa).map(|j| 1 << j)).map(ood).collect();
-        assert_eq!(rank(answers), 2, "group at {g}");
-        // The copies are in the kernel: their folded lane is zero.
-        let mut f = vec![F128::ZERO; (4 + (1 << (kappa - 1))) * LANES];
-        for (n, &x) in s.iter().enumerate() {
-            f[(n % 4 + (1 << (kappa - 1))) * LANES + group[n / 4]] = F128::from(x);
-        }
-        assert!(level0(f, &[], &challenges).1.iter().all(|&v| v == F128::ZERO));
-    }
-}
-
-/// The prover's hiding checks (`crate::zk_checks`) pass at random challenges, at real sizes, and fail where their
+/// The prover's hiding check (`crate::zk_checks`) passes at random challenges, at real sizes, and fails where its
 /// lemma does: a round whose root lies in `K`.
 #[test]
 fn the_hiding_checks_pass_at_random_challenges() {
-    use crate::zk_checks::{KEY_CHECK_WEIGHT_COEFFICIENTS, eq_at, key_opening_ok, stack_opening_ok};
+    use crate::zk_checks::{ZK_CHECK_WEIGHT_COEFFICIENTS, eq_at, zk_opening_ok};
     let mut rng = StdRng::seed_from_u64(0xC4EC);
     let mut e = || F128::from_limbs([rng.random(), rng.random()]);
     for kappa in [10usize, 12] {
@@ -539,33 +557,28 @@ fn the_hiding_checks_pass_at_random_challenges() {
             .map(|_| FoldChallenges { alpha: e(), beta: e() })
             .collect();
         let z0: Vec<F128> = (0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect();
-        let p: Vec<F128> = (0..kappa + 2).map(|_| e()).collect();
-        // The batched weight as the opening builds it: the claims' on the key lanes, the OOD and group claims' `eq`.
+        let group = crate::stack_open::GroupClaim {
+            point: (0..kappa).map(|_| e()).collect(),
+            scales: (0..verifier::zk::UNIFORM_LANES.len()).map(|_| e()).collect(),
+        };
+        // The batched weight as the opening builds it: the claims' on the data lanes, the OOD and group claims'.
         let (l_ood, l_group) = (e(), e());
-        let weight: Vec<F128> = (0..KEY_CHECK_WEIGHT_COEFFICIENTS * LANES)
+        let weight: Vec<F128> = (0..ZK_CHECK_WEIGHT_COEFFICIENTS * LANES)
             .map(|j| {
                 let (c, u) = (j / LANES, j % LANES);
                 let index = (u << kappa) + c;
-                let claims = if verifier::zk::KEY_DATA_LANES.contains(&u) {
-                    e()
-                } else {
-                    F128::ZERO
+                let uniform = verifier::zk::UNIFORM_LANES.iter().position(|&l| l == u);
+                let (claims, group) = match uniform {
+                    Some(j) => (F128::ZERO, l_group * group.scales[j] * eq_at(&group.point, c)),
+                    None => (e(), F128::ZERO),
                 };
-                let group = if u < 4 { l_group * eq_at(&p, index) } else { F128::ZERO };
                 claims + l_ood * eq_at(&z0, index) + group
             })
             .collect();
-        for group in [4usize, 20, 60] {
-            assert!(
-                stack_opening_ok(&challenges, kappa, group, &z0),
-                "kappa {kappa}, group {group}"
-            );
-        }
-        assert!(key_opening_ok(&challenges, kappa, &weight, &z0, &p), "kappa {kappa}");
+        assert!(zk_opening_ok(&challenges, kappa, &weight, &z0, &group), "kappa {kappa}");
         // Round 4's root in `K`: `alpha_4 = beta_4 k`.
         challenges[3].alpha = challenges[3].beta.mul_base(F64(7));
-        assert!(!stack_opening_ok(&challenges, kappa, 4, &z0));
-        assert!(!key_opening_ok(&challenges, kappa, &weight, &z0, &p));
+        assert!(!zk_opening_ok(&challenges, kappa, &weight, &z0, &group));
     }
 }
 

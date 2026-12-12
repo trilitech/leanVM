@@ -22,103 +22,115 @@ pub fn zk_fiat_shamir_iv(iv: &[u8; 32]) -> [u8; 32] {
     keccak_hash(&[ZK_TAG, iv].concat()).0
 }
 
-/// Uniform lanes a zk-mode stack ends its committed lanes with.
-pub const RANDOM_GROUP: usize = 4;
-
 /// The words of a zk-mode level-0 leaf's salt, uniform and drawn by the prover (`doc/zk-mode.md`, "The salts"): an
 /// unopened leaf keeps 256 bits of min-entropy whatever the rest of the proof reveals.
 pub const SALT_WORDS: usize = 4;
 
-/// The key commitment's lanes (`doc/zk-mode.md`, "The key vector"): the random group at lanes `0..4`, the key vector
-/// at lanes [`KEY_DATA_LANES`], one more uniform lane at [`KEY_LAST_LANE`], the rest absent. Its opening is in the
-/// clear, so its uniform lanes must mask the lane-fold tables and the folded lane whole: lane 0 reaches the folded
-/// lane's top coefficient, and the last lane sets every fold bit the data lanes set.
-pub const KEY_DATA_LANES: std::ops::Range<usize> = 4..7;
-pub const KEY_LAST_LANE: usize = 7;
+/// The zk stack's uniform lanes, in the order their words are drawn: lanes `0..4`, then one lane in each of the last
+/// four quads. The opening runs in the clear, so these lanes, under the group claim's weight, must mask its level-0
+/// tables, the folded lane and the OOD answer: lane 0 reaches the folded lane's top coefficient, lanes `0..4` span
+/// the first two rounds' sides, and the four late lanes put a uniform lane on the `G` side of each of the last four
+/// rounds, each in a quad of its own (`doc/zk-mode.md`, Lemma K').
+pub const UNIFORM_LANES: [usize; 8] = [0, 1, 2, 3, 51, 55, 59, 63];
 
-/// A zk-mode stack's level-0 lanes. The stack's: the data, zero lanes up to `group`, the [`RANDOM_GROUP`] uniform
-/// lanes from `group`, then absent lanes. The key commitment's (`keys`): [`KEY_DATA_LANES`] and its own uniform lanes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A zk stack commits every level-0 lane: its last uniform lane is the last lane.
+pub const ZK_LANES: usize = 1 << INITIAL_FOLDING_FACTOR;
+
+/// A zk-mode stack (`doc/zk-mode.md`, "The one-key stack"): the plain stack's data, its lanes moved to the lanes the
+/// uniform ones leave free, the key vector in a block of its own, and the [`UNIFORM_LANES`]. Every lane is committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkStack {
     pub stack_log: usize,
-    /// The first lane of the random group, a multiple of [`RANDOM_GROUP`]: 0 for the key commitment.
-    pub group: usize,
-    /// The key commitment's layout.
-    pub keys: bool,
+    /// Where each lane of the plain stack's words, cut into this stack's lanes, sits.
+    pub lane_map: Vec<usize>,
+    /// The key block's first word: the key words from there, zero to the end of its block.
+    pub keys_offset: usize,
 }
 
 impl ZkStack {
-    /// The lanes the commitment encodes: the data, the zeros and the uniform lanes.
+    /// The lanes the commitment encodes: all of them.
     pub fn lanes(&self) -> usize {
-        if self.keys {
-            KEY_LAST_LANE + 1
-        } else {
-            self.group + RANDOM_GROUP
-        }
-    }
-
-    /// The lane the data starts at.
-    pub fn data_lane(&self) -> usize {
-        if self.keys { KEY_DATA_LANES.start } else { 0 }
+        ZK_LANES
     }
 
     /// The uniform lanes, in the order their words are drawn.
     pub fn random_lanes(&self) -> Vec<usize> {
-        let group = self.group..self.group + RANDOM_GROUP;
-        if self.keys {
-            group.chain([KEY_LAST_LANE]).collect()
-        } else {
-            group.collect()
-        }
+        UNIFORM_LANES.to_vec()
     }
 
-    /// The key commitment's group claim: its four uniform lanes from 0, aligned (`doc/zk-mode.md`, "The group
-    /// claim"). The stack's opening has none.
-    pub(crate) fn group_slice(&self) -> Option<crate::GroupSlice> {
-        let lane_vars = self.stack_log - INITIAL_FOLDING_FACTOR;
-        self.keys.then_some(crate::GroupSlice {
-            offset: (self.group << lane_vars) as u64,
-            variables: lane_vars + 2,
-        })
+    /// `log2` of a lane's words.
+    pub fn lane_vars(&self) -> usize {
+        self.stack_log - INITIAL_FOLDING_FACTOR
     }
 
-    /// How its opening runs: the stack's hides its level-0 messages, the key commitment's sends them in the clear.
-    pub(crate) fn opening(&self) -> crate::whir::ZkOpening {
-        if self.keys {
-            crate::whir::ZkOpening::Clear
-        } else {
-            crate::whir::ZkOpening::Hidden
-        }
+    /// Where the plain stack's word `offset` sits: its lane moved, its place in the lane kept. A block of the plain
+    /// layout stays whole and aligned: a block smaller than a lane moves with its lane, a larger one is a run of
+    /// lanes moved to an aligned run.
+    pub fn physical(&self, offset: u64) -> u64 {
+        let vars = self.lane_vars();
+        ((self.lane_map[(offset >> vars) as usize] as u64) << vars) | (offset & ((1 << vars) - 1))
     }
 }
 
-/// The zk-mode stack of a plain layout's `2^stack_log`-word stack whose data fills `stack_lanes` lanes: the least
-/// stack of at least that size with room for the group behind the data and a zk query table at `log_inv_rate`
-/// (`doc/zk-mode.md`, "The zk layout"). `None` when no stack in the window has both.
-pub fn zk_stack(stack_log: usize, stack_lanes: usize, log_inv_rate: usize) -> Option<ZkStack> {
-    (stack_log..=MAX_STACKED_LOG).find_map(|log| {
-        // The data's lanes at this size: each doubling halves them, rounding up.
-        let lanes = stack_lanes.div_ceil(1 << (log - stack_log));
-        let group = lanes.next_multiple_of(RANDOM_GROUP);
-        (group + RANDOM_GROUP <= 1 << INITIAL_FOLDING_FACTOR && whir_zk_queries(log, log_inv_rate).is_some()).then_some(
-            ZkStack {
-                stack_log: log,
-                group,
-                keys: false,
-            },
-        )
-    })
+/// The lanes of a zk stack of `2^lane_vars`-word lanes for the plain stack's blocks of `2^log` words (`block_logs`)
+/// and `key_words` key words: each lane the plain stack's words fill, and the key block's first lane. The blocks of
+/// a lane or more, then the key block, largest first, take the lowest aligned run of free lanes; then each plain lane
+/// of smaller blocks the lowest free lane. `None` when they do not fit.
+fn place_lanes(block_logs: &[usize], lane_vars: usize, key_words: usize) -> Option<(Vec<usize>, usize)> {
+    let placed: u64 = block_logs.iter().map(|&log| 1u64 << log).sum();
+    let lanes = placed.div_ceil(1 << lane_vars) as usize;
+    let mut free = [true; ZK_LANES];
+    for lane in UNIFORM_LANES {
+        free[lane] = false;
+    }
+    // A run of `2^log` lanes at the lowest aligned start whose lanes are free.
+    let mut take = |size: usize| -> Option<usize> {
+        if size > ZK_LANES {
+            return None;
+        }
+        let start = (0..ZK_LANES)
+            .step_by(size)
+            .find(|&start| free[start..start + size].iter().all(|&f| f))?;
+        free[start..start + size].fill(false);
+        Some(start)
+    };
+    // The plain blocks lie largest first from 0 (`stack_offsets`): those of a lane or more are aligned runs at the
+    // front, in that order.
+    let mut big: Vec<usize> = block_logs.iter().copied().filter(|&log| log >= lane_vars).collect();
+    big.sort_by_key(|&log| std::cmp::Reverse(log));
+    let key_lanes = key_words.div_ceil(1 << lane_vars).max(1).next_power_of_two();
+    let mut lane_map = Vec::with_capacity(lanes);
+    let mut keys = None;
+    for log in big {
+        let size = 1usize << (log - lane_vars);
+        if keys.is_none() && key_lanes > size {
+            keys = Some(take(key_lanes)?);
+        }
+        let start = take(size)?;
+        lane_map.extend(start..start + size);
+    }
+    let keys = match keys {
+        Some(keys) => keys,
+        None => take(key_lanes)?,
+    };
+    while lane_map.len() < lanes {
+        lane_map.push(take(1)?);
+    }
+    Some((lane_map, keys << lane_vars))
 }
 
-/// The key commitment's stack for a key vector of `words` words: the least at least `MIN_STACKED_LOG` whose
-/// [`KEY_DATA_LANES`] hold them and that has a zk query table at `log_inv_rate`.
-pub fn zk_key_stack(words: usize, log_inv_rate: usize) -> Option<ZkStack> {
-    (MIN_STACKED_LOG..=MAX_STACKED_LOG).find_map(|log| {
-        let capacity = KEY_DATA_LANES.len() << (log - INITIAL_FOLDING_FACTOR);
-        (words <= capacity && whir_zk_queries(log, log_inv_rate).is_some()).then_some(ZkStack {
+/// The zk-mode stack of a plain layout whose stacked blocks are `2^log` words each (`block_logs`), of
+/// `2^stack_log` words, with a key vector of `key_words` words: the least stack of at least that size and
+/// `MIN_STACKED_LOG` whose free lanes hold the plain lanes and the key block, with a zk query table at
+/// `log_inv_rate` (`doc/zk-mode.md`, "The one-key stack"). `None` when no stack in the window has both.
+pub fn zk_stack(block_logs: &[usize], stack_log: usize, key_words: usize, log_inv_rate: usize) -> Option<ZkStack> {
+    (stack_log.max(MIN_STACKED_LOG)..=MAX_STACKED_LOG).find_map(|log| {
+        whir_zk_queries(log, log_inv_rate)?;
+        let (lane_map, keys_offset) = place_lanes(block_logs, log - INITIAL_FOLDING_FACTOR, key_words)?;
+        Some(ZkStack {
             stack_log: log,
-            group: 0,
-            keys: true,
+            lane_map,
+            keys_offset,
         })
     })
 }
@@ -197,56 +209,37 @@ mod tests {
         }
     }
 
-    /// The group fits behind the data, the stack grows when it does not, and rate 1/2 never takes the least stack.
+    /// The plain stack's lanes and the key block take the lanes the uniform ones leave free, each block whole and
+    /// aligned, at the least stack where they fit; a block of half the stack never fits beside the uniform lanes.
     #[test]
-    fn zk_stack_leaves_room_for_the_group() {
-        assert_eq!(
-            zk_stack(20, 13, 2),
-            Some(ZkStack {
-                stack_log: 20,
-                group: 16,
-                keys: false
-            })
-        );
-        assert_eq!(
-            zk_stack(20, 60, 2),
-            Some(ZkStack {
-                stack_log: 20,
-                group: 60,
-                keys: false
-            })
-        );
-        assert_eq!(
-            zk_stack(20, 61, 2),
-            Some(ZkStack {
-                stack_log: 21,
-                group: 32,
-                keys: false
-            })
-        );
-        assert_eq!(
-            zk_stack(MIN_STACKED_LOG, 3, 1).map(|s| s.stack_log),
-            Some(MIN_STACKED_LOG + 1)
-        );
-        assert_eq!(zk_stack(MAX_STACKED_LOG, 64, 1), None);
-    }
-
-    /// The key commitment's stack holds its words in its three data lanes, at the least size with a zk table.
-    #[test]
-    fn zk_key_stack_holds_the_keys_in_its_data_lanes() {
-        let lane = 1usize << (MIN_STACKED_LOG + 1 - INITIAL_FOLDING_FACTOR);
-        for (words, rate, log) in [
-            (1, 2, MIN_STACKED_LOG),
-            (3 * lane, 2, MIN_STACKED_LOG + 1),
-            (3 * lane + 1, 2, MIN_STACKED_LOG + 2),
-            (1, 1, MIN_STACKED_LOG + 1),
-        ] {
-            let stack = zk_key_stack(words, rate).unwrap();
-            assert_eq!(stack.stack_log, log, "{words} words at rate {rate}");
-            assert_eq!(
-                (stack.lanes(), stack.data_lane(), stack.random_lanes()),
-                (8, 4, vec![0, 1, 2, 3, 7])
-            );
+    fn zk_stack_places_the_data_around_the_uniform_lanes() {
+        // Two 16-lane blocks, an 8-lane one, a one-lane one, two lanes of small blocks; keys of one lane.
+        let lane_vars = 14;
+        let blocks = [18, 18, 17, 12, 13, 14, 12, 12];
+        let stack = zk_stack(&blocks, 20, 5000, 2).unwrap();
+        assert_eq!(stack.stack_log, 20);
+        assert_eq!(stack.lane_map[..16], (16..32).collect::<Vec<_>>()[..]);
+        assert_eq!(stack.lane_map[16..32], (32..48).collect::<Vec<_>>()[..]);
+        assert_eq!(stack.lane_map[32..40], (8..16).collect::<Vec<_>>()[..]);
+        assert_eq!(stack.keys_offset, 5 << lane_vars);
+        assert_eq!(stack.lane_map[40..], [4, 6, 7]);
+        for lane in stack.lane_map.iter().chain([&(stack.keys_offset >> lane_vars)]) {
+            assert!(!UNIFORM_LANES.contains(lane));
         }
+        assert_eq!(stack.physical((33 << lane_vars) + 7), (9 << lane_vars) + 7);
+        // A block of half the stack: the next stack, where it is a quarter.
+        assert_eq!(zk_stack(&[19, 12], 20, 10, 2).unwrap().stack_log, 21);
+        // A key vector of three lanes takes an aligned run of four.
+        let keys = zk_stack(&[9], 16, 3 << 10, 2).unwrap();
+        assert_eq!((keys.stack_log, keys.keys_offset), (16, 4 << 10));
+        assert_eq!(keys.lane_map, [8]);
+        // Rate 1/2 never takes the least stack.
+        assert_eq!(
+            zk_stack(&[12], MIN_STACKED_LOG, 10, 1).unwrap().stack_log,
+            MIN_STACKED_LOG + 1
+        );
+        assert_eq!(zk_stack(&[MAX_STACKED_LOG - 1], MAX_STACKED_LOG, 10, 2), None);
+        // A key vector larger than any stack, as a forged count announces.
+        assert_eq!(zk_stack(&[12], 16, 1 << 40, 2), None);
     }
 }

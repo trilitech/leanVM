@@ -616,7 +616,8 @@ mod tests {
     /// left every corrected row unchanged while it moved the running claim, so the opening proved any value
     /// (`dfac8660b2` shows it accepted). With the padding multiplier of degree `2^mu + 6` the move changes the rows:
     /// refused, for `Delta = X_0`, a random `Delta` of the high part's degree, and a random `Delta` as long as
-    /// `padfold`, in the stack's opening (point claims) and in the key commitment's (`open_dense`).
+    /// `padfold`, in the zk stack's one opening (`open_zk`, in the clear), on data moved around its uniform lanes and
+    /// a key block.
     #[test]
     fn a_zk_opening_refuses_a_value_moved_between_its_parts() {
         let log_inv_rate = 2usize;
@@ -625,96 +626,77 @@ mod tests {
             let [c0, c1] = v.to_limbs();
             verifier::E::new(c0, c1)
         };
-        // The stack's opening (point claims, its level-0 messages under keys, here zero) and the key commitment's
-        // (`open_dense`, in the clear), each on data of its own layout.
-        for key_opening in [false, true] {
-            let stack = if key_opening {
-                verifier::zk::zk_key_stack(2 << 10, log_inv_rate).unwrap()
-            } else {
-                verifier::zk::zk_stack(16, 5, log_inv_rate).unwrap()
+        // Five lanes of data, one block spanning two lanes, and a key block.
+        let lane_vars = 10;
+        let stack = verifier::zk::zk_stack(&[lane_vars + 1, lane_vars + 1, lane_vars], 16, 3000, log_inv_rate).unwrap();
+        assert_eq!(stack.stack_log, 16);
+        let npad = verifier::derive_zk_config(stack.stack_log, log_inv_rate)
+            .unwrap()
+            .padding;
+        let lane = 1usize << lane_vars;
+        let data: Vec<F64> = (0..5 * lane).map(|_| rng.random()).collect();
+        let keys: Vec<F64> = (0..3000).map(|_| rng.random()).collect();
+        // A claim on the two-lane block and one on the last lane, both on the plain stack's words.
+        let plain: Vec<(usize, usize)> = vec![(0, lane_vars + 1), (4 * lane, lane_vars)];
+        let claims: Vec<StackClaim> = plain
+            .iter()
+            .map(|&(offset, vars)| StackClaim {
+                offset: stack.physical(offset as u64) as usize,
+                low_point: (0..vars).map(|_| rng.random()).collect(),
+            })
+            .collect();
+        let values: Vec<verifier::E> = plain
+            .iter()
+            .zip(&claims)
+            .map(|(&(offset, vars), claim)| {
+                to_e(primitives::multilinear::mle_eval_par(
+                    &data[offset..][..1 << vars],
+                    &claim.low_point,
+                ))
+            })
+            .collect();
+        let points: Vec<(u64, Vec<verifier::E>)> = claims
+            .iter()
+            .map(|claim| (claim.offset as u64, claim.low_point.iter().map(|&v| to_e(v)).collect()))
+            .collect();
+        let prove = |forge: Option<forge::Forge>| {
+            let mut ps = ProverState::new([0; 4], [0; 4]);
+            let mut zk_rng = verifier::zk::ZkStream::new([7; 32]);
+            let committed = crate::stack_open::commit_zk(&mut ps, &data, &keys, &stack, log_inv_rate, &mut zk_rng);
+            if let Some(forge) = forge {
+                forge::arm(forge);
+            }
+            let ring = RingSwitchOpen {
+                offset: 0,
+                points: Vec::new(),
             };
-            let npad = verifier::derive_zk_config(stack.stack_log, log_inv_rate)
-                .unwrap()
-                .padding;
-            let lane = 1usize << (stack.stack_log - INITIAL_FOLDING_FACTOR);
-            let data_lanes = if key_opening { 2 } else { 5 };
-            let data: Vec<F64> = (0..data_lanes * lane).map(|_| rng.random()).collect();
-            let claims: Vec<StackClaim> = [(0, lane.ilog2() as usize + 1), (lane, lane.ilog2() as usize)]
-                .into_iter()
-                .map(|(offset, vars)| StackClaim {
-                    offset,
-                    low_point: (0..vars).map(|_| rng.random()).collect(),
-                })
-                .collect();
-            let values: Vec<verifier::E> = claims
-                .iter()
-                .map(|claim| {
-                    let slice = &data[claim.offset..][..1 << claim.low_point.len()];
-                    to_e(primitives::multilinear::mle_eval_par(slice, &claim.low_point))
-                })
-                .collect();
-            let shift = stack.data_lane() * lane;
-            let points: Vec<(u64, Vec<verifier::E>)> = claims
-                .iter()
-                .map(|claim| {
-                    let point = claim.low_point.iter().map(|&v| to_e(v)).collect();
-                    ((shift + claim.offset) as u64, point)
-                })
-                .collect();
-            let dense: Vec<Vec<F128>> = claims
-                .iter()
-                .map(|claim| {
-                    let mut weight = vec![F128::ZERO; data.len()];
-                    let eq = eq_table(&claim.low_point);
-                    weight[claim.offset..][..eq.len()].copy_from_slice(&eq);
-                    weight
-                })
-                .collect();
-            let prove = |forge: Option<forge::Forge>| {
-                let mut ps = ProverState::new([0; 4], [0; 4]);
-                ps.set_keys(vec![F128::ZERO; 1 << 12]);
-                let mut zk_rng = verifier::zk::ZkStream::new([7; 32]);
-                let committed = crate::stack_open::commit_zk(&mut ps, &data, stack, log_inv_rate, &mut zk_rng);
-                if let Some(forge) = forge {
-                    forge::arm(forge);
-                }
-                if key_opening {
-                    crate::stack_open::open_dense(&mut ps, committed, &dense);
-                } else {
-                    let ring = RingSwitchOpen {
-                        offset: 0,
-                        points: Vec::new(),
-                    };
-                    open(&mut ps, committed, data.clone(), &claims, &ring);
-                }
-                ps.into_proof()
-            };
-            let verify = |proof: &[u8], values: &[verifier::E]| {
-                verifier::verify_zk_point_opening(proof, stack, log_inv_rate, &points, values, !key_opening)
-            };
-            let epsilon = F128::from_limbs([3, 5]);
-            let mut forged_values = values.clone();
-            forged_values[0] += to_e(epsilon);
-            assert_eq!(verify(&prove(None), &values), Ok(()), "the honest opening");
-            let mut random = |len: usize| (0..len).map(|_| rng.random()).collect::<Vec<F128>>();
-            let directions = [
-                vec![F128::ONE],
-                random(INITIAL_FOLDING_FACTOR),
-                random(npad + INITIAL_FOLDING_FACTOR),
-            ];
-            for direction in directions {
-                let len = direction.len();
-                let forged = prove(Some(forge::Forge {
-                    epsilon,
-                    direction,
-                    skip: 0,
-                }));
-                for values in [&values, &forged_values] {
-                    assert!(
-                        verify(&forged, values).is_err(),
-                        "key opening {key_opening}, Delta of {len} coefficients"
-                    );
-                }
+            let map = crate::stack_open::RingMap([F128::ZERO; crate::ring_switch::DEGREE_E]);
+            // No key claims: the weight on the keys is zero, and the two key claims' powers go unused.
+            crate::stack_open::open_zk(&mut ps, committed, &claims, &ring, map, |_| Vec::new());
+            ps.into_proof()
+        };
+        let verify = |proof: &[u8], values: &[verifier::E]| {
+            verifier::verify_zk_point_opening(proof, &stack, log_inv_rate, &points, values)
+        };
+        let epsilon = F128::from_limbs([3, 5]);
+        let mut forged_values = values.clone();
+        forged_values[0] += to_e(epsilon);
+        assert_eq!(verify(&prove(None), &values), Ok(()), "the honest opening");
+        let mut random = |len: usize| (0..len).map(|_| rng.random()).collect::<Vec<F128>>();
+        let directions = [
+            vec![F128::ONE],
+            random(INITIAL_FOLDING_FACTOR),
+            random(npad + INITIAL_FOLDING_FACTOR),
+        ];
+        for direction in directions {
+            let len = direction.len();
+            let forged = prove(Some(forge::Forge {
+                epsilon,
+                direction,
+                skip: 0,
+            }));
+            for values in [&values, &forged_values] {
+                assert!(verify(&forged, values).is_err(), "Delta of {len} coefficients");
             }
         }
     }

@@ -245,18 +245,11 @@ impl verifier::zk::ZkRandomness for Kept {
     }
 }
 
-/// The keys `doc/zk-mode.md` says the prover draws, read off the stream at their documented place: after the
-/// stack's group, paddings and salts, before the key commitment's uniform lanes, paddings and salts.
+/// The keys `doc/zk-mode.md` says the prover draws, read off the stream at their documented place: first, before the
+/// zk stack's uniform lanes, paddings and salts.
 fn documented_keys(program: &Program, public_input: [F128; 2], proof: &[u8], words: &[u64]) -> (KeyShape, Keys) {
     let shape = dry_shape(program.bytecode(), &public_input_bytes(&public_input), proof).unwrap();
-    let stack = shape.stack(RATE).unwrap();
-    let npad = verifier::derive_zk_config(stack.stack_log, RATE).unwrap().padding;
-    let lane = 1usize << (stack.stack_log - verifier::INITIAL_FOLDING_FACTOR);
-    let salts = verifier::zk::SALT_WORDS * (lane << RATE);
-    let key_commitment_words = stack.random_lanes().len() * lane + stack.lanes() * npad + salts;
-    let key_words = 2 * (4 + shape.mask_len() + shape.hidden + shape.aux);
-    let start = words.len() - key_commitment_words - key_words;
-    let mut e = words[start..]
+    let mut e = words
         .as_chunks::<2>()
         .0
         .iter()
@@ -284,11 +277,17 @@ fn the_record_holds_at_the_documented_keys() {
         stream: ZkStream::new([8; 32]),
         words: Vec::new(),
     };
+    let before = pcs::zk_checks::rejections();
     let (proof, _) = prove_zk(&program, &witness, public_input, RATE, &mut kept).unwrap();
+    assert_eq!(
+        pcs::zk_checks::rejections(),
+        before,
+        "one attempt: its words are the stream's first"
+    );
     let (shape, keys) = documented_keys(&program, public_input, &proof, &kept.words);
     let input = public_input_bytes(&public_input);
     let holds = |keys: Keys| {
-        let recorder = prover_record(program.bytecode(), &input, &proof, keys).unwrap();
+        let (recorder, _) = prover_record(program.bytecode(), &input, &proof, keys).unwrap();
         let failing = (recorder.rows().iter())
             .filter(|[a, b, c]| recorder.evaluate(*a) * recorder.evaluate(*b) != recorder.evaluate(*c))
             .count();

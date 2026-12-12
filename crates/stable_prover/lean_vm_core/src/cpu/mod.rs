@@ -193,7 +193,7 @@ fn prove_execution(
     exec: Execution,
     public_input: [F128; 2],
     log_inv_rate: usize,
-    mut zk: Option<&mut dyn ZkRandomness>,
+    zk: Option<&mut dyn ZkRandomness>,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
     // A value read before anything wrote it is the prover's to choose: the proof would be of a weaker statement than
     // the program's.
@@ -212,16 +212,6 @@ fn prove_execution(
             log_committed: layout.shape.mu,
         });
     }
-    let zk_stack = match &zk {
-        Some(_) => Some(
-            verifier::zk::zk_stack(layout.shape.mu, layout.shape.n_lanes, log_inv_rate).ok_or(
-                ProveError::WitnessOutOfRange {
-                    log_committed: layout.shape.mu + 1,
-                },
-            )?,
-        ),
-        None => None,
-    };
     let stats = Stats {
         cycles: exec.cycles,
         table_heights: layout.rows,
@@ -244,25 +234,43 @@ fn prove_execution(
         verifier::Digest(public_input_bytes(&public_input)).words(),
     );
     announce_public(&mut ps, log_mem, w.layout.rows, log_inv_rate);
-    let committed = crate::stage!("Commit", || match (zk.as_deref_mut(), zk_stack) {
-        (Some(rng), Some(stack)) => pcs::commit_zk(&mut ps, &w.q, stack, log_inv_rate, rng),
-        _ => pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate),
-    });
-    // In zk mode, the key commitment after the stack's, then the hidden section (`doc/zk-mode.md`, stages 2 and 3).
+    // In zk mode (`doc/zk-mode.md`, stages 2 and 3): the record's counts, from a dry walk of the shape, then the key
+    // vector, which the zk stack commits with the data; the hidden section follows.
     let public_bytes = public_input_bytes(&public_input);
-    let keys = zk.map(|rng| {
-        crate::stage!("Commit keys", || {
-            let shape = verifier::zk::outer::dry_shape(program.bytecode(), &public_bytes, &ps.snapshot())
-                .expect("the dry walk of an announced shape");
+    let (committed, keys) = match zk {
+        Some(rng) => {
+            let shape = crate::stage!("Count the record", || {
+                verifier::zk::outer::dry_shape(program.bytecode(), &public_bytes, &ps.snapshot())
+                    .expect("the dry walk of an announced shape")
+            });
             let vector = crate::zk::KeyVector::draw(shape, rng);
             ps.add_scalars(&[shape.hidden, shape.aux, shape.rows].map(|count| F128::from_limbs([count as u64, 0])));
-            let stack = shape.stack(log_inv_rate).expect("a key commitment within the window");
-            let committed = pcs::commit_zk(&mut ps, &vector.words(), stack, log_inv_rate, rng);
+            let blocks: Vec<usize> = (w.layout.placements.iter())
+                .filter(|placement| !placement.is_virtual())
+                .map(|placement| placement.n_vars)
+                .collect();
+            let stack = verifier::zk::zk_stack(&blocks, w.layout.shape.mu, 2 * shape.entries(), log_inv_rate).ok_or(
+                ProveError::WitnessOutOfRange {
+                    log_committed: w.layout.shape.mu + 1,
+                },
+            )?;
+            let committed = crate::stage!("Commit", || pcs::commit_zk(
+                &mut ps,
+                &w.q,
+                &vector.words(),
+                &stack,
+                log_inv_rate,
+                rng
+            ));
             ps.set_keys(vector.pads());
             ps.set_hiding(true);
-            (vector, committed)
-        })
-    });
+            (committed, Some((vector, stack)))
+        }
+        None => (
+            crate::stage!("Commit", || pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate)),
+            None,
+        ),
+    };
 
     let (bus, table_claims) = {
         let l = &w.layout;
@@ -293,16 +301,39 @@ fn prove_execution(
     });
     let ring = opening.into_pcs_claims(offset);
     ps.set_hiding(false);
-    crate::stage!("PCS open", || pcs::open(&mut ps, committed, w.q, &slots, &ring));
-    if let Some((vector, committed)) = keys {
-        assert_eq!(ps.keys_used(), vector.shape.hidden, "every hidden scalar takes its key");
-        crate::stage!("Outer proof", || crate::zk::prove_outer(
-            &mut ps,
-            program.bytecode(),
-            &public_bytes,
-            vector,
-            committed
-        ));
+    match keys {
+        None => crate::stage!("PCS open", || pcs::open(&mut ps, committed, w.q, &slots, &ring)),
+        Some((vector, stack)) => {
+            // The verifier reads the ring switch's map here; the opening waits for the outer proof's key claims.
+            let map = pcs::ring_map(&mut ps);
+            assert_eq!(ps.keys_used(), vector.shape.hidden, "every hidden scalar takes its key");
+            drop(w.q);
+            let outer = crate::stage!("Outer proof", || crate::zk::prove_outer(
+                &mut ps,
+                program.bytecode(),
+                &public_bytes,
+                vector
+            ));
+            let at = |offset: usize| stack.physical(offset as u64) as usize;
+            let slots: Vec<pcs::StackClaim> = (slots.into_iter())
+                .map(|claim| pcs::StackClaim {
+                    offset: at(claim.offset),
+                    ..claim
+                })
+                .collect();
+            let ring = pcs::RingSwitchOpen {
+                offset: at(ring.offset),
+                ..ring
+            };
+            crate::stage!("PCS open", || pcs::open_zk(
+                &mut ps,
+                committed,
+                &slots,
+                &ring,
+                map,
+                |scales| outer.key_words(scales)
+            ));
+        }
     }
     if ps.rejected() {
         return Err(ProveError::ZkChallengesRejected { attempts: 1 });
