@@ -15,8 +15,8 @@ pcs = { package = "stable_pcs", path = "../pcs" }
 keccak_gkr = { package = "stable_keccak_gkr", path = "../keccak_gkr" }
 verifier.workspace = true
 tracing.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 primitives = { package = "stable_primitives", path = "../primitives", features = ["test-util"] }
-rand.workspace = true
 zkdsl_compiler.workspace = true
