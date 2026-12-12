@@ -401,8 +401,19 @@ fn sample_queries(ps: &mut ProverState, block_len: usize, count: usize) -> Vec<u
 
 /// Prove the weighted claim `<W, f>` on the stack `f` committed in `committed`, `level0` holding its lanes and the
 /// weight `W` as terms. The caller has bound the commitment and every claim the weight batches.
-pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: impl Level0, committed: ProverData) {
+///
+/// A zk-mode opening (`committed` padded) sends `padfold` after level 0's rounds; with `hide`, the stack's, level 0's
+/// tables, `padfold` and high part go under the transcript's keys (`doc/zk-mode.md`, "The stack's opening in zk
+/// mode").
+pub(crate) fn open(
+    ps: &mut ProverState,
+    config: &WhirConfig,
+    mut level0: impl Level0,
+    committed: ProverData,
+    hide: bool,
+) {
     let levels = config.folds.len();
+    ps.set_hiding(hide);
     let lane_challenges = fold_rounds(ps, &mut level0, 0, config.folds[0]);
     // `p`: the folded lane `P`, its `2^mu` low coefficients then the high ones; `w`: the weight over the low ones.
     let (mut p, mut w) = level0.finish();
@@ -411,11 +422,9 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: impl L
             .in_scope(|| fold_pads(&committed.pads, config.padding, &lane_challenges));
         #[cfg(test)]
         let padfold = forge::apply(&mut p, &w, padfold, &lane_challenges, config.log_inv_rates[0]);
-        // A zk-mode opening's target is hidden: its running claim after the lane fold is revealed, `<w, P_low>`
-        // (`doc/zk-mode.md`, "The revealed claim").
-        ps.add_scalar(dot_par(&p[..w.len()], &w));
         ps.add_scalars(&padfold);
     }
+    ps.set_hiding(false);
     let mut oracle = committed;
     for level in 0..levels {
         if level > 0 {
@@ -447,7 +456,9 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: impl L
         let next = tracing::info_span!("Commit", level = level + 1)
             .in_scope(|| commit_ext(&p, mu - k, k, config.log_inv_rates[level + 1]));
         ps.add_root(&next.root());
+        ps.set_hiding(hide && level == 0);
         ps.add_scalars(&high);
+        ps.set_hiding(false);
 
         // (ood) The message's value at a point the next level's list is bound by.
         ps.grind(OOD_GRINDING_BITS);
@@ -539,6 +550,10 @@ pub(crate) mod forge {
 }
 
 #[cfg(test)]
+#[path = "whir_hiding.rs"]
+mod hiding_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::stack_open::{RingSwitchOpen, StackClaim, commit, open};
@@ -591,94 +606,100 @@ mod tests {
     /// `padfold`, in the stack's opening (point claims) and in the key commitment's (`open_dense`).
     #[test]
     fn a_zk_opening_refuses_a_value_moved_between_its_parts() {
-        let (log_n, log_inv_rate, data_lanes) = (16usize, 2usize, 5usize);
-        let stack = verifier::zk::zk_stack(log_n, data_lanes, log_inv_rate).unwrap();
-        let npad = verifier::derive_zk_config(stack.stack_log, log_inv_rate)
-            .unwrap()
-            .padding;
-        let lane = 1usize << (stack.stack_log - INITIAL_FOLDING_FACTOR);
+        let log_inv_rate = 2usize;
         let mut rng = StdRng::seed_from_u64(0xF09E);
-        let data: Vec<F64> = (0..data_lanes * lane).map(|_| rng.random()).collect();
-        let claims: Vec<StackClaim> = [(0, lane.ilog2() as usize + 1), (2 * lane, lane.ilog2() as usize)]
-            .into_iter()
-            .map(|(offset, vars)| StackClaim {
-                offset,
-                low_point: (0..vars).map(|_| rng.random()).collect(),
-            })
-            .collect();
         let to_e = |v: F128| {
             let [c0, c1] = v.to_limbs();
             verifier::E::new(c0, c1)
         };
-        let values: Vec<verifier::E> = claims
-            .iter()
-            .map(|claim| {
-                let slice = &data[claim.offset..][..1 << claim.low_point.len()];
-                to_e(primitives::multilinear::mle_eval_par(slice, &claim.low_point))
-            })
-            .collect();
-        let points: Vec<(u64, Vec<verifier::E>)> = claims
-            .iter()
-            .map(|claim| (claim.offset as u64, claim.low_point.iter().map(|&v| to_e(v)).collect()))
-            .collect();
-        // The same claims as dense weights, for the key commitment's opening.
-        let dense: Vec<Vec<F128>> = claims
-            .iter()
-            .map(|claim| {
-                let mut weight = vec![F128::ZERO; data.len()];
-                let eq = eq_table(&claim.low_point);
-                weight[claim.offset..][..eq.len()].copy_from_slice(&eq);
-                weight
-            })
-            .collect();
-        let prove = |forge: Option<forge::Forge>, key_opening: bool| {
-            let mut ps = ProverState::new([0; 4], [0; 4]);
-            let mut zk_rng = verifier::zk::ZkStream::new([7; 32]);
-            let committed = crate::stack_open::commit_zk(&mut ps, &data, stack, log_inv_rate, &mut zk_rng);
-            if let Some(forge) = forge {
-                forge::arm(forge);
-            }
-            if key_opening {
-                crate::stack_open::open_dense(&mut ps, committed, &dense);
-            } else {
-                let ring = RingSwitchOpen {
-                    offset: 0,
-                    points: Vec::new(),
-                };
-                open(&mut ps, committed, data.clone(), &claims, &ring);
-            }
-            ps.into_proof()
-        };
-        let verify = |proof: &[u8], values: &[verifier::E], key_opening: bool| {
-            verifier::verify_zk_point_opening(proof, stack, log_inv_rate, &points, values, !key_opening)
-        };
-        let epsilon = F128::from_limbs([3, 5]);
-        let mut forged_values = values.clone();
-        forged_values[0] += to_e(epsilon);
-        let mut random = |len: usize| (0..len).map(|_| rng.random()).collect::<Vec<F128>>();
-        let directions = [
-            vec![F128::ONE],
-            random(INITIAL_FOLDING_FACTOR),
-            random(npad + INITIAL_FOLDING_FACTOR),
-        ];
+        // The stack's opening (point claims, its level-0 messages under keys, here zero) and the key commitment's
+        // (`open_dense`, in the clear), each on data of its own layout.
         for key_opening in [false, true] {
-            assert_eq!(
-                verify(&prove(None, key_opening), &values, key_opening),
-                Ok(()),
-                "the honest opening"
-            );
-            for direction in &directions {
-                let forge = forge::Forge {
+            let stack = if key_opening {
+                verifier::zk::zk_key_stack(2 << 10, log_inv_rate).unwrap()
+            } else {
+                verifier::zk::zk_stack(16, 5, log_inv_rate).unwrap()
+            };
+            let npad = verifier::derive_zk_config(stack.stack_log, log_inv_rate)
+                .unwrap()
+                .padding;
+            let lane = 1usize << (stack.stack_log - INITIAL_FOLDING_FACTOR);
+            let data_lanes = if key_opening { 2 } else { 5 };
+            let data: Vec<F64> = (0..data_lanes * lane).map(|_| rng.random()).collect();
+            let claims: Vec<StackClaim> = [(0, lane.ilog2() as usize + 1), (lane, lane.ilog2() as usize)]
+                .into_iter()
+                .map(|(offset, vars)| StackClaim {
+                    offset,
+                    low_point: (0..vars).map(|_| rng.random()).collect(),
+                })
+                .collect();
+            let values: Vec<verifier::E> = claims
+                .iter()
+                .map(|claim| {
+                    let slice = &data[claim.offset..][..1 << claim.low_point.len()];
+                    to_e(primitives::multilinear::mle_eval_par(slice, &claim.low_point))
+                })
+                .collect();
+            let shift = stack.data_lane() * lane;
+            let points: Vec<(u64, Vec<verifier::E>)> = claims
+                .iter()
+                .map(|claim| {
+                    let point = claim.low_point.iter().map(|&v| to_e(v)).collect();
+                    ((shift + claim.offset) as u64, point)
+                })
+                .collect();
+            let dense: Vec<Vec<F128>> = claims
+                .iter()
+                .map(|claim| {
+                    let mut weight = vec![F128::ZERO; data.len()];
+                    let eq = eq_table(&claim.low_point);
+                    weight[claim.offset..][..eq.len()].copy_from_slice(&eq);
+                    weight
+                })
+                .collect();
+            let prove = |forge: Option<forge::Forge>| {
+                let mut ps = ProverState::new([0; 4], [0; 4]);
+                ps.set_keys(vec![F128::ZERO; 1 << 12]);
+                let mut zk_rng = verifier::zk::ZkStream::new([7; 32]);
+                let committed = crate::stack_open::commit_zk(&mut ps, &data, stack, log_inv_rate, &mut zk_rng);
+                if let Some(forge) = forge {
+                    forge::arm(forge);
+                }
+                if key_opening {
+                    crate::stack_open::open_dense(&mut ps, committed, &dense);
+                } else {
+                    let ring = RingSwitchOpen {
+                        offset: 0,
+                        points: Vec::new(),
+                    };
+                    open(&mut ps, committed, data.clone(), &claims, &ring);
+                }
+                ps.into_proof()
+            };
+            let verify = |proof: &[u8], values: &[verifier::E]| {
+                verifier::verify_zk_point_opening(proof, stack, log_inv_rate, &points, values, !key_opening)
+            };
+            let epsilon = F128::from_limbs([3, 5]);
+            let mut forged_values = values.clone();
+            forged_values[0] += to_e(epsilon);
+            assert_eq!(verify(&prove(None), &values), Ok(()), "the honest opening");
+            let mut random = |len: usize| (0..len).map(|_| rng.random()).collect::<Vec<F128>>();
+            let directions = [
+                vec![F128::ONE],
+                random(INITIAL_FOLDING_FACTOR),
+                random(npad + INITIAL_FOLDING_FACTOR),
+            ];
+            for direction in directions {
+                let len = direction.len();
+                let forged = prove(Some(forge::Forge {
                     epsilon,
-                    direction: direction.clone(),
+                    direction,
                     skip: 0,
-                };
-                let forged = prove(Some(forge), key_opening);
+                }));
                 for values in [&values, &forged_values] {
                     assert!(
-                        verify(&forged, values, key_opening).is_err(),
-                        "key opening {key_opening}, Delta of {} coefficients",
-                        direction.len()
+                        verify(&forged, values).is_err(),
+                        "key opening {key_opening}, Delta of {len} coefficients"
                     );
                 }
             }
@@ -909,172 +930,6 @@ mod tests {
                 let want = novel_sum_at(&p, &novel_basis_at(&Subspace::new(mu + 1), q));
                 assert_eq!(vals, [want], "k {k}, mu {mu}, position {q}");
             }
-        }
-    }
-
-    /// A model of what a zk-mode level 0 reveals of the stack before its queries, linear in the stack: the six
-    /// lane-fold tables, the folded lane `f^(1)` (low then high coefficients), the group claim's value `mu` (when
-    /// `group_claim`) and the OOD answer, as `K` coordinates. The stack has `n` committed lanes of `2^kappa` words; the
-    /// random group is the lanes `group`; the batched weight is random on the data lanes (the claims'), plus the OOD
-    /// claim's `eq(z_0, .)` everywhere and, with `group_claim`, the group claim's `eq(p, .)` on the group's words. The
-    /// paddings do not enter these values. Returns the columns for the group's words and for the data words.
-    struct LevelZero {
-        group: Vec<Vec<F64>>,
-        data: Vec<Vec<F64>>,
-        lane: usize,
-    }
-
-    const TABLE_WORDS: usize = 2 * 4 * INITIAL_FOLDING_FACTOR;
-
-    impl LevelZero {
-        fn new(kappa: usize, n: usize, group: &[usize], group_claim: bool, rng: &mut StdRng) -> Self {
-            let mut e = || F128::from_limbs([rng.random(), rng.random()]);
-            let (lane, lanes) = (1usize << kappa, 1usize << INITIAL_FOLDING_FACTOR);
-            let group_words: Vec<usize> = group.iter().flat_map(|&g| g * lane..(g + 1) * lane).collect();
-            let in_group = |i: usize| group.contains(&(i / lane));
-            let z0: Vec<F128> = (0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect();
-            let p: Vec<F128> = (0..kappa + 2).map(|_| e()).collect();
-            let (lambda_ood, lambda_group) = (e(), e());
-            let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
-                .map(|_| FoldChallenges { alpha: e(), beta: e() })
-                .collect();
-            let (eq_z0, eq_p) = (eq_table(&z0), eq_table(&p));
-            let mut weight: Vec<F128> = (0..lane * lanes)
-                .map(|i| if i < n * lane && !in_group(i) { e() } else { F128::ZERO })
-                .collect();
-            for (w, &q) in weight.iter_mut().zip(&eq_z0) {
-                *w += lambda_ood * q;
-            }
-            if group_claim {
-                for (&i, &q) in group_words.iter().zip(&eq_p) {
-                    weight[i] += lambda_group * q;
-                }
-            }
-            let transpose = |v: &dyn Fn(usize) -> F128| -> Vec<F128> {
-                (0..lane * lanes).map(|i| v(i % lanes * lane + i / lanes)).collect()
-            };
-            let w = transpose(&|i| weight[i]);
-            let column = |i: usize| {
-                let mut stack = vec![F128::ZERO; lane * lanes];
-                stack[i] = F128::ONE;
-                let mut dense = Dense {
-                    f: transpose(&|j| stack[j]),
-                    w: w.clone(),
-                    stride: lanes,
-                };
-                let mut revealed = Vec::new();
-                for ch in &challenges {
-                    revealed.extend(dense.table());
-                    dense.fold(ch);
-                }
-                revealed.extend(&dense.f);
-                if group_claim {
-                    let at = group_words.iter().position(|&g| g == i);
-                    revealed.push(at.map_or(F128::ZERO, |k| eq_p[k]));
-                }
-                revealed.push(eq_z0[i]);
-                revealed
-                    .iter()
-                    .flat_map(|v| v.to_limbs().map(F64))
-                    .collect::<Vec<F64>>()
-            };
-            Self {
-                group: group_words.iter().map(|&i| column(i)).collect(),
-                data: (0..n * lane).filter(|&i| !in_group(i)).map(column).collect(),
-                lane,
-            }
-        }
-
-        /// The ranks over `K` of the revealed words in `rows`, as a function of the group alone and of the group and
-        /// the data: equal when the group masks every data dependence (the values are then uniform on a set that
-        /// does not depend on the data), the difference the `K` words of the data they reveal otherwise.
-        fn ranks(&self, rows: std::ops::Range<usize>) -> (usize, usize) {
-            let cut = |cols: &[Vec<F64>]| -> Vec<Vec<F64>> { cols.iter().map(|c| c[rows.clone()].to_vec()).collect() };
-            let both: Vec<Vec<F64>> = cut(&self.group).into_iter().chain(cut(&self.data)).collect();
-            (rank(cut(&self.group)), rank(both))
-        }
-
-        fn tables(&self) -> std::ops::Range<usize> {
-            0..TABLE_WORDS
-        }
-
-        fn f1_high(&self) -> std::ops::Range<usize> {
-            TABLE_WORDS + 2 * self.lane..TABLE_WORDS + 2 * (self.lane + INITIAL_FOLDING_FACTOR)
-        }
-
-        /// Everything after the tables: `f^(1)`, `mu` when present, the OOD answer.
-        fn after_tables(&self) -> std::ops::Range<usize> {
-            TABLE_WORDS..self.group[0].len()
-        }
-    }
-
-    /// `doc/zk-mode.md` 3.7, "The lane fold": as built (the group at lanes `n - 4 .. n`, the group claim), level 0
-    /// reveals `K`-linear functionals of the data that no group word masks. The lane-fold tables reveal `6, 12, 24` `K`
-    /// words of the data at `n = 8, 16, 64`, and `f^(1)`'s high part `2, 4, 8`: the top `popcount(n/4 - 1)`
-    /// coefficients of `f^(1)` reach only data lanes. The counts do not depend on `kappa` or the challenges.
-    #[test]
-    fn the_built_level_zero_reveals_data() {
-        let mut rng = StdRng::seed_from_u64(0x6A0C);
-        for kappa in [5usize, 6] {
-            for (n, tables, high, total) in [(8usize, 6usize, 2usize, 14usize), (16, 12, 4, 24), (64, 24, 8, 44)] {
-                let group: Vec<usize> = (n - 4..n).collect();
-                let model = LevelZero::new(kappa, n, &group, true, &mut rng);
-                let leak = |(g, b): (usize, usize)| b - g;
-                assert_eq!(
-                    leak(model.ranks(model.tables())),
-                    tables,
-                    "kappa {kappa}, n {n}: tables"
-                );
-                assert_eq!(
-                    leak(model.ranks(model.f1_high())),
-                    high,
-                    "kappa {kappa}, n {n}: f^(1)'s high part"
-                );
-                assert_eq!(
-                    leak(model.ranks(0..model.group[0].len())),
-                    total,
-                    "kappa {kappa}, n {n}: in all"
-                );
-            }
-        }
-    }
-
-    /// The group claim does not mask the lane-fold tables whatever the group's place: with the group at lane 0 the
-    /// tables still reveal data.
-    #[test]
-    fn no_group_placement_masks_the_lane_fold_tables() {
-        let mut rng = StdRng::seed_from_u64(0x6A0D);
-        for n in [8usize, 16, 64] {
-            let model = LevelZero::new(6, n, &[0, 1, 2, 3], true, &mut rng);
-            let (g, b) = model.ranks(model.tables());
-            assert!(g < b, "n {n}: the group masks the tables ({g} of {b})");
-        }
-    }
-
-    /// The fix `doc/zk-mode.md` 3.7 proposes: the lane-fold tables under pads, and a random group of four lanes with
-    /// lane 0 and a lane of one bit among them, such that every fold bit below `log2 n` is one in some group lane.
-    /// Then the group's words mask `f^(1)` (low and high) and the OOD answer jointly, with no group claim: the ranks
-    /// with and without the data agree. An aligned group (lanes `0..4`) does not, its weights sharing the factor of
-    /// rounds 3 to 6; nor does `{0, 3, 12, 48}`, whose only lane of weight degree 5 or more is lane 0.
-    #[test]
-    fn a_group_covering_every_fold_bit_masks_f1_and_the_ood_answer() {
-        let mut rng = StdRng::seed_from_u64(0x6A0E);
-        for kappa in [5usize, 6, 8] {
-            for (n, group) in [
-                (8usize, [0usize, 1, 2, 4]),
-                (16, [0, 3, 4, 8]),
-                (36, [0, 7, 24, 32]),
-                (64, [0, 1, 6, 56]),
-            ] {
-                let model = LevelZero::new(kappa, n, &group, false, &mut rng);
-                let (g, b) = model.ranks(model.after_tables());
-                assert_eq!(g, b, "kappa {kappa}, n {n}, group {group:?}");
-            }
-        }
-        for (n, group) in [(16usize, [0usize, 1, 2, 3]), (64, [0, 1, 2, 3]), (64, [0, 3, 12, 48])] {
-            let model = LevelZero::new(6, n, &group, false, &mut rng);
-            let (g, b) = model.ranks(model.after_tables());
-            assert!(g < b, "n {n}: the group {group:?} masks f^(1)");
         }
     }
 }

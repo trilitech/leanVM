@@ -64,8 +64,8 @@ pub struct Committed {
     /// A zk-mode commitment's message: the data, the zero lanes and the random group, which [`open`] folds in place of
     /// its caller's stack.
     zk_message: Option<Vec<F64>>,
-    /// A zk-mode commitment's random group: its first lane.
-    group: Option<usize>,
+    /// A zk-mode commitment's layout.
+    zk: Option<ZkStack>,
 }
 
 /// Commit to the `2^log_n`-word stack whose lane blocks that carry data are `stack` at rate `2^-log_inv_rate`, send
@@ -87,14 +87,14 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
         log_inv_rate,
         ood: StackClaim { offset: 0, low_point },
         zk_message: None,
-        group: None,
+        zk: None,
     }
 }
 
-/// [`commit`] in zk mode (`doc/zk-mode.md`, "Commit"): the stack `zk` lays out, its data lanes `stack` then zero lanes
-/// then the random group, every lane padded, every level-0 leaf salted, the randomness drawn from `rng` in the note's
-/// order: the group's words, lane by lane, then each committed lane's padding, lane 0 first, then each leaf's salt,
-/// leaf 0 first.
+/// [`commit`] in zk mode (`doc/zk-mode.md`, "Commit"): the stack `zk` lays out, its data `stack` from its data lane,
+/// its uniform lanes, every committed lane padded, every level-0 leaf salted, the randomness drawn from `rng` in the
+/// note's order: the uniform lanes' words, lane by lane, then each committed lane's padding, lane 0 first, then each
+/// leaf's salt, leaf 0 first.
 pub fn commit_zk(
     ps: &mut ProverState,
     stack: &[F64],
@@ -104,13 +104,24 @@ pub fn commit_zk(
 ) -> Committed {
     let log_n = zk.stack_log;
     let lane = 1usize << (log_n - INITIAL_FOLDING_FACTOR);
-    assert!(stack.len() <= zk.group * lane, "the data fits before the random group");
     let npad = verifier::derive_zk_config(log_n, log_inv_rate)
         .unwrap_or_else(|e| panic!("zk whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"))
         .padding;
-    let mut message = stack.to_vec();
-    message.resize(zk.group * lane, F64::ZERO);
-    message.extend((0..RANDOM_GROUP * lane).map(|_| F64(rng.next_word())));
+    let mut message = vec![F64::ZERO; zk.lanes() * lane];
+    let data = zk.data_lane() * lane;
+    let random = zk.random_lanes();
+    assert!(
+        random
+            .iter()
+            .all(|&l| data + stack.len() <= l * lane || l * lane < data),
+        "the data fits between the uniform lanes"
+    );
+    message[data..][..stack.len()].copy_from_slice(stack);
+    for l in random {
+        for word in &mut message[l * lane..][..lane] {
+            *word = F64(rng.next_word());
+        }
+    }
     let pads: Vec<F64> = (0..zk.lanes() * npad).map(|_| F64(rng.next_word())).collect();
     let leaves = 1usize << (log_n - INITIAL_FOLDING_FACTOR + log_inv_rate);
     let salts: Vec<F64> = (0..leaves * verifier::zk::SALT_WORDS)
@@ -127,12 +138,12 @@ pub fn commit_zk(
         log_inv_rate,
         ood: StackClaim { offset: 0, low_point },
         zk_message: Some(message),
-        group: Some(zk.group),
+        zk: Some(zk),
     }
 }
 
-/// A zk-mode opening's claim on its random group (`doc/zk-mode.md`, "The group claim"): a point of the group's aligned
-/// slice, the group's value there, sent, and the grind before the batching challenge. Returns the claim.
+/// The key commitment's claim on its random group (`doc/zk-mode.md`, "The group claim"): a point of the group's
+/// aligned slice, the group's value there, sent, and the grind before the batching challenge. Returns the claim.
 fn group_claim(ps: &mut ProverState, message: &[F64], log_n: usize, group: usize) -> StackClaim {
     let lane_vars = log_n - INITIAL_FOLDING_FACTOR;
     let offset = group << lane_vars;
@@ -145,9 +156,9 @@ fn group_claim(ps: &mut ProverState, message: &[F64], log_n: usize, group: usize
     StackClaim { offset, low_point }
 }
 
-/// Open a zk-mode commitment (`commit_zk`) at linear claims of any weight: each `weights[k]` is a weight on the
-/// stack's first words, the rest zero. The OOD sample's claim follows them, then the group's. Level 0 runs on the
-/// weight written out, so the stack is small: the key commitment's.
+/// Open the key commitment (`commit_zk` with the key layout) at linear claims of any weight: each `weights[k]` is a
+/// weight on the key words, which start at the layout's data lane. The OOD sample's claim follows them, then the
+/// group's. Level 0 runs on the weight written out, so the stack is small. Its messages are in the clear.
 pub fn open_dense(ps: &mut ProverState, committed: Committed, weights: &[Vec<F128>]) {
     let Committed {
         prover_data,
@@ -155,18 +166,20 @@ pub fn open_dense(ps: &mut ProverState, committed: Committed, weights: &[Vec<F12
         log_inv_rate,
         ood,
         zk_message,
-        group,
+        zk,
     } = committed;
-    let (Some(message), Some(group)) = (zk_message, group) else {
+    let (Some(message), Some(zk)) = (zk_message, zk) else {
         panic!("a dense opening is a zk-mode commitment's")
     };
+    assert!(zk.keys, "a dense opening is the key commitment's");
     let config = verifier::derive_zk_config(log_n, log_inv_rate)
         .unwrap_or_else(|e| panic!("zk whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
-    let group = group_claim(ps, &message, log_n, group);
+    let group = group_claim(ps, &message, log_n, zk.group);
     let lambdas = powers(ps.sample(), weights.len() + 2);
     let mut dense = vec![F128::ZERO; 1 << log_n];
+    let data = zk.data_lane() << (log_n - INITIAL_FOLDING_FACTOR);
     for (weight, &lambda) in weights.iter().zip(&lambdas) {
-        for (d, &w) in dense.iter_mut().zip(weight) {
+        for (d, &w) in dense[data..].iter_mut().zip(weight) {
             *d += lambda * w;
         }
     }
@@ -189,7 +202,7 @@ pub fn open_dense(ps: &mut ProverState, committed: Committed, weights: &[Vec<F12
         w: transpose(&|i| dense[i]),
         stride,
     };
-    whir::open(ps, &config, level0, prover_data);
+    whir::open(ps, &config, level0, prover_data, false);
 }
 
 /// Open the committed stack at every point claim, then the OOD sample's, and every ring-switched claim, in one WHIR
@@ -210,7 +223,7 @@ pub fn open(
         log_inv_rate,
         ood,
         zk_message,
-        group,
+        zk,
     } = committed;
     let config = match zk_message {
         Some(_) => verifier::derive_zk_config(log_n, log_inv_rate),
@@ -218,7 +231,7 @@ pub fn open(
     }
     .unwrap_or_else(|e| panic!("whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
     let stack = zk_message.unwrap_or(stack);
-    let mut point_claims = [point_claims, &[ood]].concat();
+    let point_claims = [point_claims, &[ood]].concat();
     let qkeccak = 1usize << ring.qkeccak_vars();
     assert!(ring.offset.is_multiple_of(qkeccak), "q_keccak is aligned");
     assert!(ring.offset + qkeccak <= 1 << log_n, "q_keccak lies inside the stack");
@@ -236,9 +249,7 @@ pub fn open(
     // One grind covers the map's challenges and lambda: one verifier message.
     ps.grind(BATCH_GRINDING_BITS);
     let phi = ring_switch::coordinate_weights(&std::array::from_fn(|_| ps.sample()));
-    if let Some(group) = group {
-        point_claims.push(group_claim(ps, &stack, log_n, group));
-    }
+    assert!(zk.is_none_or(|zk| !zk.keys), "the key commitment opens with open_dense");
     let lambdas = powers(ps.sample(), ring.points.len() + point_claims.len());
     let (ring_lambdas, point_lambdas) = lambdas.split_at(ring.points.len());
     let rings: Vec<RingWeight> = ring
@@ -254,7 +265,7 @@ pub fn open(
     let lane_vars = log_n - INITIAL_FOLDING_FACTOR;
     let (terms, a) = tracing::info_span!("Basis")
         .in_scope(|| basis::initial_basis(log_n, lane_vars, &point_claims, point_lambdas, ring.offset, &rings));
-    whir::open(ps, &config, LaneRounds::new(stack, terms, a), prover_data);
+    whir::open(ps, &config, LaneRounds::new(stack, terms, a), prover_data, zk.is_some());
 }
 
 #[cfg(test)]

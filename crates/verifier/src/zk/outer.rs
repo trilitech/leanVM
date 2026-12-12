@@ -3,16 +3,13 @@
 
 use super::record::{Keys, Recorder, Sym, record};
 use super::spartan::{self, MaskClaim, RowClaim, log_rows, mask_len};
-use super::{ZkStack, zk_fiat_shamir_iv, zk_stack};
+use super::{ZkStack, zk_fiat_shamir_iv, zk_key_stack};
 use crate::field::E;
 use crate::hash::Digest;
-use crate::multilinear::{eq_kernel, log2_ceil};
+use crate::multilinear::eq_kernel;
 use crate::transcript::Transcript;
 use crate::whir::{INITIAL_FOLDING_FACTOR, OOD_GRINDING_BITS};
-use crate::{
-    Bytecode, MAX_STACKED_LOG, MIN_STACKED_LOG, StackClaim, Summary, VerifierError, read_ood, require,
-    verify_stacked_opening, walk_core,
-};
+use crate::{Bytecode, StackClaim, Summary, VerifierError, read_ood, require, verify_stacked_opening, walk_core};
 
 /// The outer proof's dummy operands: two rows `z_0 z_1 = z_2`, `z_3 z_4 = z_5`.
 pub const DUMMIES: usize = 6;
@@ -54,15 +51,9 @@ impl KeyShape {
         self.keys_at() + self.hidden + self.aux
     }
 
-    /// The key vector's words, two per entry, low word first, as a stack: its log size and the lanes they fill.
+    /// The key vector's words, two per entry, low word first, as the key commitment's stack (`zk_key_stack`).
     pub fn stack(&self, log_inv_rate: usize) -> Option<ZkStack> {
-        let words = 2 * self.entries();
-        let log = log2_ceil(words as u64).max(MIN_STACKED_LOG);
-        if log > MAX_STACKED_LOG {
-            return None;
-        }
-        let lanes = words.div_ceil(1 << (log - INITIAL_FOLDING_FACTOR));
-        zk_stack(log, lanes, log_inv_rate)
+        zk_key_stack(2 * self.entries(), log_inv_rate)
     }
 }
 
@@ -102,16 +93,21 @@ impl KeySection {
 }
 
 /// The weight of `entries`' linear claim on the key vector, at a point of its stack: entry `e` holds words `2e` and
-/// `2e + 1`, its value `w_0 + y w_1`.
-fn entry_weight(entries: Vec<E>, point: &[E]) -> E {
-    let bits = log2_ceil(2 * entries.len() as u64);
-    let eq = eq_kernel(&point[..bits]);
-    let above: E = point[bits..].iter().map(|&x| E::ONE + x).product();
+/// `2e + 1` of the key words, which start at the stack's data lane, its value `w_0 + y w_1`.
+fn entry_weight(entries: &[E], stack: &ZkStack, point: &[E]) -> E {
+    let lane_vars = stack.stack_log - INITIAL_FOLDING_FACTOR;
+    let (low, lane) = point.split_at(lane_vars);
+    let eq_lanes = eq_kernel(lane);
+    let eq_low = eq_kernel(low);
+    let at = |word: usize| {
+        let index = (stack.data_lane() << lane_vars) + word;
+        eq_lanes[index >> lane_vars] * eq_low[index & ((1 << lane_vars) - 1)]
+    };
     let mut total = E::ZERO;
     for (e, &weight) in entries.iter().enumerate() {
-        total += weight * (eq[2 * e] + Y * eq[2 * e + 1]);
+        total += weight * (at(2 * e) + Y * at(2 * e + 1));
     }
-    total * above
+    total
 }
 
 /// The row claim pulled back onto the key vector: each entry's weight and the constant, so that the claim is
@@ -178,10 +174,10 @@ pub fn verify(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Res
     );
     let claims: Vec<StackClaim> = vec![
         (
-            Box::new(move |x| entry_weight(row_weights.clone(), x)),
+            Box::new(move |x| entry_weight(&row_weights, &stack, x)),
             rows.value + constant,
         ),
-        (Box::new(move |x| entry_weight(mask_weights.clone(), x)), mask.value),
+        (Box::new(move |x| entry_weight(&mask_weights, &stack, x)), mask.value),
         ood,
     ];
     verify_stacked_opening::<E>(
@@ -191,7 +187,7 @@ pub fn verify(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Res
         stack.lanes(),
         walked.log_inv_rate,
         claims,
-        Some(stack.group_slice()),
+        Some(&stack),
     )?;
     let read = transcript.finish()?;
     Ok(walked.summary(read))
