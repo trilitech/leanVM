@@ -55,6 +55,16 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Each committed column's log size, in column order: the plain stack's blocks, which a zk stack moves around its
+    /// uniform lanes (`verifier::zk::zk_stack`). The verifier's are its layout's `blocks`, the same sizes.
+    pub(crate) fn zk_blocks(&self) -> Vec<usize> {
+        self.placements
+            .iter()
+            .flatten()
+            .map(|placement| placement.variables)
+            .collect()
+    }
+
     /// Words of the committed columns, before the stack's pad to a power of two.
     pub(crate) fn committed_size(&self) -> usize {
         self.placements.iter().flatten().map(|p| 1usize << p.variables).sum()
@@ -263,5 +273,83 @@ pub(crate) fn build(program: &Program, exec: &Execution, l: Layout) -> Witness {
         virt,
         layout: l,
         keccak_reduction,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use verifier::layout::{BUS_BITS, build_layout};
+
+    /// The verifier's copy of a program of `2^log_bytecode` instructions, each one `XOR`: only its size matters here.
+    fn bytecode(log_bytecode: usize) -> verifier::Bytecode {
+        // Slot-major: slot `s` of every instruction, then slot `s + 1`; the opcode is slot 3.
+        let n = 1 << log_bytecode;
+        let mut stacked = vec![0u64; n << BUS_BITS];
+        stacked[3 * n..4 * n].fill(crate::tables::OP_XOR.0);
+        verifier::Bytecode::new(&stacked).expect("a program of XORs")
+    }
+
+    /// The prover lays out its zk stack from its own placements (`Layout::zk_blocks`) and `shape.mu`, the verifier
+    /// from its layout's `blocks` and `stack_log`. At random sizes, for key vectors from a few words to more than any
+    /// stack holds, and at every rate, the two give the same zk stack, or both none, and agree on every committed
+    /// column's place. Many cases grow the stack past its size for the fewest keys, and the largest key vector fits
+    /// no stack.
+    #[test]
+    fn the_prover_and_the_verifier_lay_out_one_zk_stack() {
+        let mut rng = StdRng::seed_from_u64(0x2b1c);
+        let (mut grown, mut refused) = (0, 0);
+        for case in 0..300 {
+            let log_bytecode = rng.random_range(0..=10);
+            let log_mem = rng.random_range(1..=20);
+            let rows: [usize; tables::N_TABLES] = std::array::from_fn(|_| {
+                let log = rng.random_range(0..=18);
+                rng.random_range(0..=1usize << log)
+            });
+            let prover = layout_of(log_bytecode, log_mem, rows);
+            let bytecode = bytecode(log_bytecode);
+            let announced: Vec<u64> = rows.iter().map(|&r| r as u64).collect();
+            let verifier = build_layout(&bytecode, log_mem as u64, &announced).expect("valid sizes");
+            assert_eq!(prover.shape.mu, verifier.stack_log, "case {case}: the plain stack");
+            assert_eq!(prover.zk_blocks(), verifier.blocks, "case {case}: the plain blocks");
+            let plain_lanes = prover.shape.mu - verifier::INITIAL_FOLDING_FACTOR;
+            for key_words in [
+                2,
+                5000,
+                1 << plain_lanes,
+                3 << plain_lanes,
+                9 << plain_lanes,
+                20 << plain_lanes,
+                1 << 30,
+            ] {
+                for log_inv_rate in 1..=4 {
+                    let ours = verifier::zk::zk_stack(&prover.zk_blocks(), prover.shape.mu, key_words, log_inv_rate);
+                    let theirs = verifier::zk::zk_stack(&verifier.blocks, verifier.stack_log, key_words, log_inv_rate);
+                    assert_eq!(ours, theirs, "case {case}, {key_words} key words, rate {log_inv_rate}");
+                    let Some(stack) = ours else {
+                        refused += 1;
+                        continue;
+                    };
+                    let least = verifier::zk::zk_stack(&verifier.blocks, verifier.stack_log, 2, log_inv_rate);
+                    if least.is_some_and(|least| stack.stack_log > least.stack_log) {
+                        grown += 1;
+                    }
+                    for (column, placement) in prover.placements.iter().enumerate() {
+                        let Some(placement) = placement else {
+                            continue;
+                        };
+                        let theirs = verifier.placements[column].expect("a committed column");
+                        assert_eq!((placement.variables, placement.index), (theirs.variables, theirs.index));
+                        assert!(
+                            stack.physical(placement.index) + (1 << placement.variables) <= stack.keys_offset as u64
+                                || stack.physical(placement.index) >= (stack.keys_offset + key_words) as u64,
+                            "case {case}: column {column} clear of the keys"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(grown > 0 && refused > 0, "{grown} grown, {refused} refused");
     }
 }

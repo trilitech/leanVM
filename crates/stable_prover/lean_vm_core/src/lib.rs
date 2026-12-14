@@ -24,6 +24,7 @@ pub mod pcs;
 mod prover;
 pub mod tables;
 mod witness;
+mod zk;
 
 pub use prover::StableProver;
 

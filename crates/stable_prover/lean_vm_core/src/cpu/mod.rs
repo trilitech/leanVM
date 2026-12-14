@@ -13,6 +13,7 @@ use verifier::layout::{
     BYTECODE_FINAL_COUNTERS, GLOBAL_COLUMN_BASES, KeccakColumn, MEMORY_0, MEMORY_1, MEMORY_2, MEMORY_FINAL_COUNTERS,
     NUM_GLOBAL_COLUMNS, TABLE_WIDTHS, keccak_column,
 };
+use verifier::zk::ZkRandomness;
 use verifier::{n_xi_powers, xi_form_base, xi_offsets};
 
 mod execute;
@@ -51,6 +52,12 @@ pub enum ProveError {
     /// The committed witness is `2^log_committed` words, outside the
     /// `2^MIN_STACKED_LOG..=2^MAX_STACKED_LOG` every verifier accepts
     WitnessOutOfRange { log_committed: usize },
+    /// A zk-mode proof's public challenges failed a hiding check (`pcs::zk_checks`) at every one of `attempts`
+    /// attempts, each from fresh randomness. Each attempt fails with probability below `2^-49`.
+    ZkChallengesRejected { attempts: usize },
+    /// The stack's opening would batch `claims` claims, more than the `MAX_STACKED_CLAIMS` every verifier accepts: in
+    /// zk mode, the plain claims and the row, mask and group claims.
+    TooManyClaims { claims: usize },
 }
 
 impl std::fmt::Display for ProveError {
@@ -70,6 +77,15 @@ impl std::fmt::Display for ProveError {
                 "the committed witness would be 2^{log_committed} words, outside the verifiable 2^{}..=2^{}",
                 pcs::MIN_STACKED_LOG,
                 pcs::MAX_STACKED_LOG
+            ),
+            Self::ZkChallengesRejected { attempts } => write!(
+                f,
+                "the zk-mode proof's challenges failed a hiding check at each of {attempts} attempts"
+            ),
+            Self::TooManyClaims { claims } => write!(
+                f,
+                "the opening would batch {claims} claims, more than the verifiable {}",
+                verifier::MAX_STACKED_CLAIMS
             ),
         }
     }
@@ -121,15 +137,61 @@ pub fn prove(
     }
     let exec =
         crate::stage!("Execute program", || execute(program, witness, public_input)).map_err(ProveError::Execution)?;
-    prove_execution(program, exec, public_input, log_inv_rate)
+    prove_execution(program, exec, public_input, log_inv_rate, None)
 }
 
-/// [`prove`], from the program's run.
+/// [`prove`] in zk mode (`doc/zk-mode.md`): the zk-mode Fiat-Shamir IV, a hiding commitment, every scalar from the bus
+/// to the Keccak reduction under a one-time pad, and the outer proof of the verifier's checks on the padded values,
+/// every random value drawn from `rng`. [`verify_zk`] checks it. A seed is for one proof only: the default source is
+/// [`os_zk_stream`], seeded by the operating system.
+///
+/// When the challenges fail a hiding check (`pcs::zk_checks`, `doc/zk-mode.md` section 4.9), the attempt is
+/// discarded and the proof made again from the next words of `rng`, at most [`::pcs::zk_checks::MAX_ZK_ATTEMPTS`]
+/// times; then [`ProveError::ZkChallengesRejected`].
+#[tracing::instrument(name = "Prove", skip_all, fields(log_inv_rate, zk = true))]
+pub fn prove_zk(
+    program: &Program,
+    witness: &[(String, Vec<Vec<F192>>)],
+    public_input: [F192; 2],
+    log_inv_rate: usize,
+    rng: &mut dyn ZkRandomness,
+) -> Result<(Vec<u8>, Stats), ProveError> {
+    if !(pcs::MIN_LOG_INV_RATE..=pcs::MAX_LOG_INV_RATE).contains(&log_inv_rate) {
+        return Err(ProveError::InvalidRate { log_inv_rate });
+    }
+    for _ in 0..::pcs::zk_checks::MAX_ZK_ATTEMPTS {
+        let exec = crate::stage!("Execute program", || execute(program, witness, public_input))
+            .map_err(ProveError::Execution)?;
+        match prove_execution(program, exec, public_input, log_inv_rate, Some(&mut *rng)) {
+            Err(ProveError::ZkChallengesRejected { .. }) => {
+                tracing::warn!("zk-mode challenges rejected, proving again")
+            }
+            result => return result,
+        }
+    }
+    Err(ProveError::ZkChallengesRejected {
+        attempts: ::pcs::zk_checks::MAX_ZK_ATTEMPTS,
+    })
+}
+
+/// A zk-mode prover's default randomness: the [`verifier::zk::ZkStream`] of a fresh seed from the operating system,
+/// for one proof. Tests and test vectors pass a [`verifier::zk::ZkStream`] of an explicit seed instead.
+pub fn os_zk_stream() -> verifier::zk::ZkStream {
+    use rand::TryRngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut seed)
+        .expect("the operating system's randomness");
+    verifier::zk::ZkStream::new(seed)
+}
+
+/// [`prove`], from the program's run, in zk mode when given its randomness.
 fn prove_execution(
     program: &Program,
     exec: Execution,
     public_input: [F192; 2],
     log_inv_rate: usize,
+    zk: Option<&mut dyn ZkRandomness>,
 ) -> Result<(Vec<u8>, Stats), ProveError> {
     // A value read before anything wrote it is the prover's to choose: the proof would be of a weaker statement than
     // the program's.
@@ -159,12 +221,58 @@ fn prove_execution(
 
     // The statement, the program's IV and the public input, seeds the transcript; the sizes and the commitment come
     // before any challenge.
+    let iv = program.bytecode().fiat_shamir_iv();
+    let iv = if zk.is_some() {
+        verifier::zk::zk_fiat_shamir_iv(&iv)
+    } else {
+        iv
+    };
     let mut ps = ProverState::new(
-        verifier::Digest(program.bytecode().fiat_shamir_iv()).words(),
+        verifier::Digest(iv).words(),
         verifier::Digest(public_input_bytes(&public_input)).words(),
     );
     announce_public(&mut ps, log_mem, w.layout.rows, log_inv_rate);
-    let committed = crate::stage!("Commit", || pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate));
+    // In zk mode (`doc/zk-mode.md`, stages 2 and 3): the record's counts, from a dry walk of the shape, then the key
+    // vector, which the zk stack commits with the data; the hidden section follows.
+    let public_bytes = public_input_bytes(&public_input);
+    let (committed, keys, stack_claims) = match zk {
+        Some(rng) => {
+            let dry = crate::stage!("Count the record", || {
+                verifier::zk::outer::dry_walk(program.bytecode(), &public_bytes, &ps.snapshot())
+                    .expect("the dry walk of an announced shape")
+            });
+            // The opening's claims are a function of the shape: refuse now rather than after the outer proof.
+            zk_claims_fit(dry.stack_claims)?;
+            let shape = dry.shape;
+            let vector = crate::zk::KeyVector::draw(shape, rng);
+            ps.add_scalars(&[shape.hidden, shape.aux, shape.rows].map(|count| F192::from_limbs([count as u64, 0, 0])));
+            let stack = verifier::zk::zk_stack(
+                &w.layout.zk_blocks(),
+                w.layout.shape.mu,
+                verifier::zk::WORDS_PER_ENTRY * shape.entries(),
+                log_inv_rate,
+            )
+            .ok_or(ProveError::WitnessOutOfRange {
+                log_committed: w.layout.shape.mu + 1,
+            })?;
+            let committed = crate::stage!("Commit", || pcs::commit_zk(
+                &mut ps,
+                &w.q,
+                &vector.words(),
+                &stack,
+                log_inv_rate,
+                rng
+            ));
+            ps.set_keys(vector.pads());
+            ps.set_hiding(true);
+            (committed, Some((vector, stack)), dry.stack_claims)
+        }
+        None => (
+            crate::stage!("Commit", || pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate)),
+            None,
+            0,
+        ),
+    };
 
     let (bus, table_claims) = {
         let l = &w.layout;
@@ -194,8 +302,60 @@ fn prove_execution(
             .prove(&mut ps, &w.q[offset..][..1 << n_vars], &output)
     });
     let ring = opening.into_pcs_claims(offset);
-    crate::stage!("PCS open", || pcs::open(&mut ps, committed, w.q, &slots, &ring));
+    ps.set_hiding(false);
+    match keys {
+        None => crate::stage!("PCS open", || pcs::open(&mut ps, committed, w.q, &slots, &ring)),
+        Some((vector, stack)) => {
+            // The verifier reads the ring switch's map here; the opening waits for the outer proof's key claims.
+            let map = pcs::ring_map(&mut ps);
+            assert_eq!(ps.keys_used(), vector.shape.hidden, "every hidden scalar takes its key");
+            assert_eq!(
+                ring.points.len() + slots.len() + 1,
+                stack_claims,
+                "the dry walk counted the opening's claims"
+            );
+            drop(w.q);
+            let outer = crate::stage!("Outer proof", || crate::zk::prove_outer(
+                &mut ps,
+                program.bytecode(),
+                &public_bytes,
+                vector
+            ));
+            let at = |offset: usize| stack.physical(offset as u64) as usize;
+            let slots: Vec<pcs::StackClaim> = (slots.into_iter())
+                .map(|claim| pcs::StackClaim {
+                    offset: at(claim.offset),
+                    ..claim
+                })
+                .collect();
+            let ring = pcs::RingSwitchOpen {
+                offset: at(ring.offset),
+                ..ring
+            };
+            crate::stage!("PCS open", || pcs::open_zk(
+                &mut ps,
+                committed,
+                &slots,
+                &ring,
+                map,
+                |scales| outer.key_words(scales)
+            ));
+        }
+    }
+    if ps.rejected() {
+        return Err(ProveError::ZkChallengesRejected { attempts: 1 });
+    }
     Ok((ps.into_proof(), stats))
+}
+
+/// Whether a zk stack's opening of `stack_claims` plain claims (the ring switch's, the point claims and the OOD claim)
+/// stays within `MAX_STACKED_CLAIMS` once the row, mask and group claims join it.
+fn zk_claims_fit(stack_claims: usize) -> Result<(), ProveError> {
+    let claims = stack_claims + verifier::zk::outer::ZK_EXTRA_CLAIMS;
+    if claims > verifier::MAX_STACKED_CLAIMS {
+        return Err(ProveError::TooManyClaims { claims });
+    }
+    Ok(())
 }
 
 /// Everything the PCS has to open, in the order that feeds the batch's weights:
@@ -268,6 +428,16 @@ pub fn verify(
     verifier::verify_execution(program.bytecode(), &public_input_bytes(public_input), proof)
 }
 
+/// [`verify`] for a zk-mode proof ([`prove_zk`]).
+#[tracing::instrument(name = "Verify", skip_all, fields(zk = true))]
+pub fn verify_zk(
+    program: &Program,
+    public_input: &[F192; 2],
+    proof: &[u8],
+) -> Result<verifier::Summary, verifier::VerifierError> {
+    verifier::verify_execution_zk(program.bytecode(), &public_input_bytes(public_input), proof)
+}
+
 /// Locate a claim on column `col` at `point`: it lives in the slot at the column's offset,
 /// with the claim's point as the low point.
 ///
@@ -288,6 +458,21 @@ fn slot_claim(l: &Layout, col: usize, point: Vec<F192>) -> pcs::StackClaim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zk-mode opening batches the row, mask and group claims past the plain ones: a shape whose plain claims fit
+    /// `MAX_STACKED_CLAIMS` but not with those three is refused with an error when the zk layout is chosen, before the
+    /// commitment, not by a panic in the opening after the outer proof.
+    #[test]
+    fn a_zk_opening_past_the_claim_limit_is_refused() {
+        let (max, extra) = (verifier::MAX_STACKED_CLAIMS, verifier::zk::outer::ZK_EXTRA_CLAIMS);
+        assert!(zk_claims_fit(max - extra).is_ok());
+        for plain in max - extra + 1..=max + 1 {
+            assert!(
+                matches!(zk_claims_fit(plain), Err(ProveError::TooManyClaims { claims }) if claims == plain + extra),
+                "{plain} plain claims"
+            );
+        }
+    }
 
     /// `SET` of a prover word.
     fn set(o: u32, k: F192) -> Op {
@@ -418,7 +603,7 @@ mod tests {
         primitives::hash::keccak_f(&mut out);
         exec.mem.cell_mut(60).word = F192::new(out[0], out[1], 0);
         exec.mem.cell_mut(61).word = F192::new(out[2], out[3], 0);
-        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE).unwrap();
+        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE, None).unwrap();
         verify(&program, &pi, &proof).expect_err("a capacity off its cells verifies");
     }
 
@@ -573,7 +758,7 @@ mod tests {
         for (k, c) in cells_of(&at4).into_iter().enumerate() {
             exec.mem.cell_mut(82 + k).word = c;
         }
-        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE).unwrap();
+        let (proof, _) = prove_execution(&program, exec, pi, crate::pcs::TEST_LOG_INV_RATE, None).unwrap();
         verify(&program, &pi, &proof).expect_err("a node off its slot verifies");
     }
 
