@@ -104,11 +104,25 @@ pub fn record<R>(dry: bool, keys: Option<Keys>, walk: impl FnOnce() -> R) -> (R,
         keys,
         ..Recorder::default()
     };
-    let previous = RECORDER.with(|recorder| recorder.replace(Some(fresh)));
-    assert!(previous.is_none(), "one recording walk at a time");
+    RECORDER.with(|recorder| {
+        let mut recorder = recorder.borrow_mut();
+        assert!(recorder.is_none(), "one recording walk at a time");
+        *recorder = Some(fresh);
+    });
+    let _clear = Recording;
     let result = walk();
     let recorder = RECORDER.with(|recorder| recorder.take()).expect("the walk's recorder");
     (result, recorder)
+}
+
+/// Clears the thread's recorder when dropped, so that a walk that panics leaves none behind.
+struct Recording;
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        // The thread-local may already be gone if the thread is exiting.
+        let _ = RECORDER.try_with(|recorder| recorder.take());
+    }
 }
 
 impl Recorder {
@@ -397,5 +411,15 @@ mod tests {
             .sum::<E>()
             + constant;
         assert_eq!(direct, via_keys);
+    }
+
+    /// A walk that panics leaves no recorder behind: the next walk on the thread records afresh.
+    #[test]
+    fn a_panicking_walk_clears_its_recorder() {
+        let panicked = std::panic::catch_unwind(|| record(true, None, || panic!("the walk fails")));
+        assert!(panicked.is_err());
+        assert!(RECORDER.with(|recorder| recorder.borrow().is_none()));
+        let ((), recorder) = record(true, None, || ());
+        assert_eq!(recorder.n_nodes(), 0);
     }
 }
