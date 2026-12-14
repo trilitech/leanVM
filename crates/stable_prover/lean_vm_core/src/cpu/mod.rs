@@ -256,15 +256,15 @@ fn prove_execution(
             let shape = dry.shape;
             let vector = crate::zk::KeyVector::draw(shape, rng);
             ps.add_scalars(&[shape.hidden, shape.aux, shape.rows].map(|count| F128::from_limbs([count as u64, 0])));
-            let blocks: Vec<usize> = (w.layout.placements.iter())
-                .filter(|placement| !placement.is_virtual())
-                .map(|placement| placement.n_vars)
-                .collect();
-            let stack = verifier::zk::zk_stack(&blocks, w.layout.shape.mu, 2 * shape.entries(), log_inv_rate).ok_or(
-                ProveError::WitnessOutOfRange {
-                    log_committed: w.layout.shape.mu + 1,
-                },
-            )?;
+            let stack = verifier::zk::zk_stack(
+                &w.layout.zk_blocks(),
+                w.layout.shape.mu,
+                2 * shape.entries(),
+                log_inv_rate,
+            )
+            .ok_or(ProveError::WitnessOutOfRange {
+                log_committed: w.layout.shape.mu + 1,
+            })?;
             let committed = crate::stage!("Commit", || pcs::commit_zk(
                 &mut ps,
                 &w.q,
