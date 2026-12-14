@@ -743,13 +743,13 @@ impl OpeningShape {
 fn opening_placeholders(ph: &mut Placeholders, kbc: usize) {
     let (minm, maxm) = (verifier::min_execution_stacked_log(kbc), verifier::MAX_STACKED_LOG);
     let n_log_sizes = maxm - minm + 1;
-    // Every execution stacks above the PCS floor, so its placed words fill more than half the stack, and more than half
-    // the level-0 lanes: the zero lanes a level-0 leaf leads with are fewer than half.
-    assert!(
-        minm > verifier::MIN_STACKED_LOG,
-        "the guest's executions stack above the PCS floor"
-    );
-    ph.set("ZERO_LANES_CAP", (1usize << verifier::INITIAL_FOLDING_FACTOR) / 2);
+    // An execution that stacks above the PCS floor places more than half the stack, and so fills more than half the
+    // level-0 lanes: the zero lanes a level-0 leaf leads with are fewer than half. A small program's executions may
+    // stack at the floor, where a leaf leads with up to all lanes but one zero: the guest then dispatches on every
+    // count. Either way the range check pins the lane count (`open_stacked`).
+    let lanes_0 = 1usize << verifier::INITIAL_FOLDING_FACTOR;
+    let above_floor = minm > verifier::MIN_STACKED_LOG;
+    ph.set("ZERO_LANES_CAP", if above_floor { lanes_0 / 2 } else { lanes_0 });
     // The guest's rate selector is `g^rate / g`.
     const _: () = assert!(MIN_LOG_INV_RATE == 1);
     let cands: Vec<OpeningShape> = (MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE)
