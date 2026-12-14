@@ -15,6 +15,9 @@
 //! every transaction from zero, whatever the tree's shape.
 
 mod batch;
+mod zk;
+pub(crate) use zk::{leaf_witness_zk, zk_iv};
+pub use zk::{prove_leaf_zk, prove_node_zk, zk_guests, zk_leaf_cycles};
 
 use super::cells::{cell_bytes, count, word_bytes};
 use super::child::gen_verify;

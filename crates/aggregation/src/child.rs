@@ -132,7 +132,7 @@ fn col_group_order(kbc: usize, column_offsets: &[usize]) -> Vec<F192> {
 /// Per bus side, its blocks in their stacking order (`leaf::layout`'s offsets), each run of a block group
 /// ([`block_groups`]) named once. The guest certifies the native verifier's order (descending kappa, then index)
 /// before it derives offsets from it.
-fn block_group_order(kbc: usize, sides: &[Vec<Block>; 3]) -> Vec<F192> {
+pub(super) fn block_group_order(kbc: usize, sides: &[Vec<Block>; 3]) -> Vec<F192> {
     let mut side_starts = vec![0];
     for blocks in sides {
         side_starts.push(side_starts.last().unwrap() + blocks.len());
@@ -161,7 +161,12 @@ fn block_group_order(kbc: usize, sides: &[Vec<Block>; 3]) -> Vec<F192> {
 /// opened its position, the cap's nodes (zero where no query reaches) and which of them the queries reach. The guest
 /// leaves unconstrained what no path needs, harmlessly: node 0 and the children of a node it does not hash, and the
 /// flags of cells 0 and 1 and of an unreached cap leaf under a hashed parent, which nothing reads.
-fn merkle_hints(queries: &[usize], depth: &[usize], zeros: usize, openings: &[Vec<verifier::MerklePath>]) -> SubHints {
+pub(super) fn merkle_hints(
+    queries: &[usize],
+    depth: &[usize],
+    zeros: usize,
+    openings: &[Vec<verifier::MerklePath>],
+) -> SubHints {
     let mut hints = Vec::new();
     let levels = queries.iter().zip(depth);
     for (level, ((&queries, &depth), paths)) in levels.zip(openings).enumerate() {
