@@ -3,6 +3,8 @@
 
 use bench_harness::Plan;
 use isa::{Prover, pretty_f64, pretty_integer};
+use std::path::Path;
+use verifier::zk::ZkStream;
 use verifier::{E, K};
 use zkdsl_compiler::{compile, parse};
 
@@ -10,8 +12,17 @@ use zkdsl_compiler::{compile, parse};
 /// `mul_range` recurrence), binding `g^{F(n)}` as the public input. Prints the
 /// benchmark report. Proving runs one discarded warmup pass followed by
 /// `plan.repeat` measured passes (see [`bench_harness`]).
-pub fn run_fibonacci<P: Prover>(n: usize, log_inv_rate: usize, plan: Plan) {
-    let trace_span = tracing::info_span!("Fibonacci", n, log_inv_rate).entered();
+///
+/// With `zk_seed`, the stable prover proves in zk mode (`doc/zk-mode.md`), its randomness the [`ZkStream`] of that
+/// seed, and the zk verifier checks. With `proof_out`, the proof's bytes are written there.
+pub fn run_fibonacci<P: Prover>(
+    n: usize,
+    log_inv_rate: usize,
+    zk_seed: Option<[u8; 32]>,
+    proof_out: Option<&Path>,
+    plan: Plan,
+) {
+    let trace_span = tracing::info_span!("Fibonacci", n, log_inv_rate, zk = zk_seed.is_some()).entered();
 
     let (src, pi) = fibonacci_program(n);
     let program = isa::Program::from(compile(&parse(&src).unwrap()));
@@ -20,12 +31,27 @@ pub fn run_fibonacci<P: Prover>(n: usize, log_inv_rate: usize, plan: Plan) {
     // Only the final measured pass of each stage is traced (see `run_aggregation`).
     let ((proof, stats), prove_time) = plan.warm_then_measure(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
-        P::prove(&program, &[], pi, log_inv_rate).expect("the Fibonacci program proves")
+        match zk_seed {
+            Some(seed) => {
+                let pi = pi.map(stable_lean_vm_core::cpu::from_scalar);
+                stable_lean_vm_core::cpu::prove_zk(&program, &[], pi, log_inv_rate, &mut ZkStream::new(seed))
+                    .map_err(|e| e.to_string())
+            }
+            None => P::prove(&program, &[], pi, log_inv_rate),
+        }
+        .expect("the Fibonacci program proves")
     });
     let (_, verify_time) = Plan::new(plan.repeat, 0).measure_quiet(|last| {
         let _quiet = (!last).then(bench_harness::suppress_tracing);
-        verifier::verify_execution(program.bytecode(), &public_input, &proof).unwrap()
+        match zk_seed {
+            Some(_) => verifier::verify_execution_zk(program.bytecode(), &public_input, &proof),
+            None => verifier::verify_execution(program.bytecode(), &public_input, &proof),
+        }
+        .unwrap()
     });
+    if let Some(path) = proof_out {
+        std::fs::write(path, &proof).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    }
 
     drop(trace_span);
 
@@ -111,6 +137,19 @@ mod tests {
         super::run_fibonacci::<stable_lean_vm_core::StableProver>(
             200_000,
             stable_lean_vm_core::pcs::TEST_LOG_INV_RATE,
+            None,
+            None,
+            bench_harness::Plan::default(),
+        );
+    }
+
+    #[test]
+    fn fibonacci_zk() {
+        super::run_fibonacci::<stable_lean_vm_core::StableProver>(
+            200_000,
+            stable_lean_vm_core::pcs::TEST_LOG_INV_RATE,
+            Some([7; 32]),
+            None,
             bench_harness::Plan::default(),
         );
     }

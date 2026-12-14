@@ -22,6 +22,7 @@ zkdsl_compiler.workspace = true
 lean_xmss.workspace = true
 lean_sphincs.workspace = true
 stable_lean_vm_core = { path = "../crates/stable_prover/lean_vm_core" }
+primitives = { package = "stable_primitives", path = "../crates/stable_prover/primitives" }
 experimental_dispatch = { path = "../crates/experimental_dispatch", features = ["cpu_tiers"] }
 allocator.workspace = true
 bench_harness.workspace = true
