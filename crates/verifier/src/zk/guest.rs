@@ -278,15 +278,31 @@ fn run(
     collect: bool,
 ) -> (Result<Summary, VerifierError>, Trace) {
     let mut trace = Trace::default();
+    let result = with_model(hints, || {
+        walk(bytecode, public_input, proof, bytecode_value, collect, &mut trace)
+    });
+    (result, trace)
+}
+
+/// Clears the thread's model when dropped, so that a walk that panics leaves none behind for the next.
+struct ModelGuard;
+
+impl Drop for ModelGuard {
+    fn drop(&mut self) {
+        MODEL.with(|model| model.take());
+    }
+}
+
+/// `f`, run with a fresh model of `hints` installed on this thread, cleared after it even if it panics.
+fn with_model<R>(hints: GuestHints, f: impl FnOnce() -> R) -> R {
     let fresh = Model {
         hints,
         ..Model::default()
     };
     let previous = MODEL.with(|model| model.replace(Some(fresh)));
     assert!(previous.is_none(), "one guest-shaped walk at a time");
-    let result = walk(bytecode, public_input, proof, bytecode_value, collect, &mut trace);
-    MODEL.with(|model| model.take());
-    (result, trace)
+    let _guard = ModelGuard;
+    f()
 }
 
 fn walk(
@@ -636,5 +652,32 @@ pub mod check {
             report.opening_bytes += 1;
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A walk that panics clears the thread's model, and the next walk runs: here a real one, over a proof of
+    /// nothing, which it refuses.
+    #[test]
+    fn a_walk_after_a_panicking_one() {
+        let panicked = std::panic::catch_unwind(|| {
+            with_model(GuestHints::default(), || {
+                with(|model| model.aux());
+                panic!("a walk that panics")
+            })
+        });
+        assert!(panicked.is_err());
+        assert!(MODEL.with(|model| model.borrow().is_none()), "the model is cleared");
+        // An all-zero bytecode of 2^6 instructions.
+        let len = 1usize << (6 + crate::layout::BUS_BITS);
+        let mut prepared = (len as u64).to_le_bytes().to_vec();
+        prepared.extend([0; 32]);
+        prepared.extend(1u32.to_le_bytes());
+        prepared.extend(0u32.to_le_bytes());
+        let bytecode = Bytecode::from_prepared(&prepared).unwrap();
+        assert!(hints(&bytecode, &[0; 32], &[], None).is_err());
     }
 }
