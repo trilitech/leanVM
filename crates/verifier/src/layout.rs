@@ -9,7 +9,6 @@ use crate::keccak::{
 use crate::multilinear::{Placement, log2_ceil, log2_strict, stack_offsets};
 use crate::value::Value;
 use crate::whir::INITIAL_FOLDING_FACTOR;
-use crate::zk::record::Sym;
 use crate::{VerifierError, require};
 use std::collections::BTreeMap;
 use std::ops::Add;
@@ -242,14 +241,30 @@ pub struct Table {
     pub columns: Vec<String>,
     pub padding: Vec<E>, // the row a padding row holds
     pub flushes: Flushes,
-    pub constraints: fn(&[E]) -> Vec<E>,
-    /// The same constraints over a zk-mode walk's values.
-    pub recorded_constraints: fn(&[Sym]) -> Vec<Sym>,
+    pub constraints: Constraints,
+}
+
+/// A table's polynomial constraints on its row, besides its flushes: one generic function, over [`E`] for a plain
+/// walk and over [`Sym`](crate::zk::record::Sym) for a zk-mode one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Constraints {
+    None,
+    Jump,
+}
+
+impl Constraints {
+    /// The constraints at the columns' values.
+    pub fn at<V: Value>(self, columns: &[V]) -> Vec<V> {
+        match self {
+            Self::None => vec![],
+            Self::Jump => jump_constraints(columns),
+        }
+    }
 }
 
 impl Table {
     pub fn n_constraints(&self) -> usize {
-        (self.constraints)(&vec![E::ZERO; self.width()]).len()
+        self.constraints.at(&vec![E::ZERO; self.width()]).len()
     }
 
     pub fn width(&self) -> usize {
@@ -694,8 +709,7 @@ pub fn tables() -> Vec<Table> {
         padding: vec![E::ZERO; columns.len()],
         columns,
         flushes,
-        constraints: |_| vec![],
-        recorded_constraints: |_| vec![],
+        constraints: Constraints::None,
     };
     let named = |columns: &[&str]| columns.iter().map(|name| name.to_string()).collect();
     let mut keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak());
@@ -714,8 +728,7 @@ pub fn tables() -> Vec<Table> {
         table(OP_SET, named(SET_COLUMNS), flushes_set()),
         table(OP_DEREF, named(DEREF_COLUMNS), flushes_deref()),
         Table {
-            constraints: jump_constraints::<E>,
-            recorded_constraints: jump_constraints::<Sym>,
+            constraints: Constraints::Jump,
             ..table(OP_JUMP, named(JUMP_COLUMNS), flushes_jump())
         },
         keccak,
