@@ -121,6 +121,18 @@ impl ZkChild {
             .collect()
     }
 
+    /// The front scalars a proof of this shape reads, the opening's included: a dry walk of the native zk-mode
+    /// verifier over the announcement, then zeros. Its bytecode is the all-zero one of `2^kbc` instructions, as in
+    /// [`Self::zk_stack`]: the count depends on the shape alone.
+    pub fn front_scalars(&self) -> usize {
+        let prefix: Vec<u8> = (self.key().into_iter())
+            .flat_map(|word| [word, 0, 0])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        verifier::zk::outer::dry_front_scalars(&shape_bytecode(self.kbc), &prefix)
+            .expect("a dry walk of an admitted shape")
+    }
+
     /// The zk stack the native verifier lays out for this shape, and each committed column's offset in it. Of the
     /// program it reads the bytecode's size alone, `kbc`, which a guest is compiled for: the rest is what a proof
     /// announces.
@@ -214,6 +226,20 @@ pub(crate) fn add_zk_child_placeholders(map: &mut BTreeMap<String, String>, kbc:
                 "an admitted shape has a zk opening"
             );
             assert_eq!(shape.keys_at(), ZK_KEYS_AT);
+            // `zk_key_table` reads a key word's index bits past `keys_offset` alone: the block is aligned to its size.
+            assert_eq!(
+                stack.keys_offset % (verifier::zk::WORDS_PER_ENTRY * shape.entries()).next_power_of_two(),
+                0,
+                "a key block aligned to its size"
+            );
+            // `zk_aux_section` absorbs 4 q + k auxiliary values, 1 <= k <= 4.
+            assert!(shape.aux >= 1, "an admitted shape has an auxiliary value");
+            // The proof's front scalars, the opening's included, fit the guest's stream.
+            let scalars = child.front_scalars();
+            assert!(
+                scalars <= ZK_STREAM_CAP,
+                "a zk child reads {scalars} front scalars, past ZK_STREAM_CAP"
+            );
             ((stack.stack_log - min_size) as u64, stack.keys_offset as u64, offsets)
         })
         .collect();
@@ -324,8 +350,9 @@ pub(crate) fn zk_child_hints(
         ("block_group_order", block_group_order(kbc, &sides)),
     ];
     out.extend(super::tables::zk_ring_roots(&layout.ring_map));
+    // At least one auxiliary value (asserted of every entry at bake time): `zk_aux_section` absorbs 4 q + k, 1 <= k <= 4.
     let n = child.counts[1];
-    let q = (n - 1) / 4;
+    let q = n.checked_sub(1).ok_or(AggregateError::InvalidChild)? / 4;
     out.push(("zk_aux_groups", vec![count(q), count(n - 4 * q - 1)]));
     let rows = child.counts[2];
     let block = 1 << super::tables::FOLD_LO;
