@@ -215,21 +215,59 @@ fn tampered_zk_proofs_are_refused() {
     }
 }
 
+/// Where each scalar the walk read sits in the proof's front, walking its real layout: a scalar (a grinding nonce
+/// among them) is 24 bytes, its three words; a digest is 32, its four words, and stands for two scalars, its halves
+/// `(w0, w1, 0)` and `(w2, w3, 0)`. Gives each scalar's byte offset, and where the front ends.
+fn scalar_offsets(proof: &[u8], scalars: &[verifier::E]) -> (Vec<usize>, usize) {
+    let word = |at: usize| u64::from_le_bytes(proof[at..at + 8].try_into().unwrap());
+    let (mut offsets, mut at, mut i) = (Vec::with_capacity(scalars.len()), 0, 0);
+    while i < scalars.len() {
+        if verifier::E::new(word(at), word(at + 8), word(at + 16)) == scalars[i] {
+            offsets.push(at);
+            (at, i) = (at + 24, i + 1);
+        } else {
+            let halves = [
+                verifier::E::new(word(at), word(at + 8), 0),
+                verifier::E::new(word(at + 16), word(at + 24), 0),
+            ];
+            assert_eq!(scalars.get(i..i + 2), Some(&halves[..]), "scalar {i} at byte {at}");
+            offsets.extend([at, at + 16]);
+            (at, i) = (at + 32, i + 2);
+        }
+    }
+    (offsets, at)
+}
+
 /// Every scalar of a zk proof (the absorbed front of its bytes, in transcript order) is bound: changing any one is
-/// refused, the folded padding's included.
+/// refused, from the commitment's root to the last, the outer proof, mu, the level-0 messages and the folded padding
+/// included.
 #[test]
 fn every_zk_scalar_is_bound() {
     let program = program();
     let (secret, _) = two_witnesses();
     let (proof, public_input) = prove_with(&program, secret, 6);
     let input = public_input_bytes(&public_input);
-    let scalars = verify_zk(&program, &public_input, &proof).unwrap().read.scalars.len();
-    for i in 0..scalars {
+    let scalars = verify_zk(&program, &public_input, &proof).unwrap().read.scalars;
+    let (offsets, front) = scalar_offsets(&proof, &scalars);
+    // The walk spans the front at its real widths, past the `16 * scalars` bytes a 16-byte scalar would reach.
+    assert!(
+        front > 16 * scalars.len() && front <= proof.len(),
+        "front {front} of {}",
+        proof.len()
+    );
+    eprintln!(
+        "{} scalars over the front's {front} bytes, of {}",
+        scalars.len(),
+        proof.len()
+    );
+    for (i, &at) in offsets.iter().enumerate() {
         let mut bad = proof.clone();
-        bad[16 * i + 3] ^= 0x01;
+        // A byte inside the scalar's (or the digest half's) first word.
+        bad[at + 3] ^= 0x01;
         assert!(
             verifier::verify_execution_zk(program.bytecode(), &input, &bad).is_err(),
-            "scalar {i} of {scalars}"
+            "scalar {i} of {} at byte {at}",
+            scalars.len()
         );
     }
 }
