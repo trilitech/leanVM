@@ -10,11 +10,12 @@ mod stack_open;
 mod whir;
 mod whir_induce;
 mod whir_lanes;
+pub mod zk_checks;
 
 // Merkle leaves and the ring switch read words as their bytes, which are the little-endian ones the verifier hashes.
 const _: () = assert!(cfg!(target_endian = "little"));
 
-pub use stack_open::{Committed, RingSwitchOpen, StackClaim, commit, open};
+pub use stack_open::{Committed, RingMap, RingSwitchOpen, StackClaim, commit, commit_zk, open, open_zk, ring_map};
 
 /// `len` values written by the pool `N` at a time, `chunk(k)` giving values `N k..N k + N`, those past `len` dropped.
 fn collect_chunks<T: Send, const N: usize>(len: usize, chunk: impl Fn(usize) -> [T; N] + Sync) -> Vec<T> {

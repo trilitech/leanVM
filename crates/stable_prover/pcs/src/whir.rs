@@ -71,6 +71,9 @@ pub(crate) struct ProverData {
     /// the others' zeros. A deeper level's row is its leaf: `E` lanes, lane 0 first, three words each.
     row_words: usize,
     tree: MerkleTree,
+    /// A zk-mode level 0's paddings: `npad` words per committed lane, lane 0 first (`doc/zk-mode.md`, "Commit").
+    /// Empty in a plain commitment.
+    pads: Vec<F64>,
 }
 
 impl ProverData {
@@ -124,6 +127,105 @@ pub(crate) fn commit(message: &[F64], log_n: usize, log_inv_rate: usize) -> Prov
         codeword,
         row_words: n_lanes,
         tree,
+        pads: Vec::new(),
+    }
+}
+
+/// [`commit`] with every lane padded (`doc/zk-mode.md`, "Commit"): lane `u`'s codeword at `x` is its plain one plus
+/// `M(x) R_u(x)`, `M(x) = What_kappa(x + s)` the padding multiplier ([`verifier::zk_padding_factor`]), `R_u` the
+/// novel-basis polynomial of the `npad` words `pads[u npad..]`, `kappa` the lane's variables and `s` the first basis
+/// element past the domain. Row `x`'s leaf is salted (`doc/zk-mode.md`, "Commit"): the row is `salts[SALT_WORDS x..]`
+/// then the lanes.
+pub(crate) fn commit_padded(
+    message: &[F64],
+    log_n: usize,
+    log_inv_rate: usize,
+    pads: Vec<F64>,
+    salts: &[F64],
+) -> ProverData {
+    let log_rows = log_n - INITIAL_FOLDING_FACTOR;
+    let n_lanes = message.len() >> log_rows;
+    assert!(
+        message.len() == n_lanes << log_rows && n_lanes == 1 << INITIAL_FOLDING_FACTOR,
+        "a zk stack commits every lane"
+    );
+    let npad = pads.len() / n_lanes;
+    assert!(pads.len() == n_lanes * npad && 0 < npad && npad <= 1 << log_rows);
+    let log_domain = log_rows + log_inv_rate;
+    let ntt = AdditiveNttF64::standard(log_domain);
+    let mut codeword = tracing::info_span!("NTT", kind = "base encode", log_domain, lanes = n_lanes).in_scope(|| {
+        ntt.encode_lane_major(
+            message,
+            n_lanes,
+            log_inv_rate,
+            &mut vec![(); 1 << log_domain],
+            |_, _| {},
+        )
+    });
+    // The paddings' codewords: a message of `2^p >= npad` words per lane, at the rate that fills the domain.
+    let log_pad = npad.next_power_of_two().ilog2() as usize;
+    let mut pad_message = vec![F64::ZERO; n_lanes << log_pad];
+    for (lane, pad) in pad_message.chunks_exact_mut(1 << log_pad).zip(pads.chunks_exact(npad)) {
+        lane[..npad].copy_from_slice(pad);
+    }
+    let padding = tracing::info_span!("NTT", kind = "padding encode", log_domain, lanes = n_lanes).in_scope(|| {
+        ntt.encode_lane_major(
+            &pad_message,
+            n_lanes,
+            log_domain - log_pad,
+            &mut vec![(); 1 << log_domain],
+            |_, _| {},
+        )
+    });
+    // The multiplier `M(x) = What_kappa(x + s)`: `What_kappa` is F_2-linear, its value at a point the sum of its
+    // values at the point's bits.
+    let subspace = verifier::Subspace::new(log_rows);
+    let what = |x: u64| subspace.at(verifier::K(x));
+    let bits: Vec<Vec<verifier::K>> = (0..log_domain).map(|j| what(1 << j)).collect();
+    let shift = what(1 << log_domain);
+    let zero = vec![verifier::K::ZERO; log_rows + 1];
+    parallel::chunks_mut(&mut codeword, CHUNK * n_lanes, |i, rows| {
+        for (r, row) in rows.chunks_exact_mut(n_lanes).enumerate() {
+            let q = i * CHUNK + r;
+            let mut at = zero.clone();
+            for (_, bit) in bits.iter().enumerate().filter(|(j, _)| (q >> j) & 1 == 1) {
+                for (a, &b) in at.iter_mut().zip(bit) {
+                    *a = *a + b;
+                }
+            }
+            let factor = F64(verifier::zk_padding_factor(&at, &shift).0);
+            for (word, &pad) in row.iter_mut().zip(&padding[q * n_lanes..][..n_lanes]) {
+                *word += factor * pad;
+            }
+        }
+    });
+    drop(padding);
+    // Each row behind its salt.
+    const SALT: usize = verifier::zk::SALT_WORDS;
+    assert_eq!(salts.len(), SALT << log_domain, "a salt per leaf");
+    let row_words = SALT + n_lanes;
+    let mut salted = vec![F64::ZERO; row_words << log_domain];
+    parallel::chunks_mut(&mut salted, CHUNK * row_words, |i, rows| {
+        for (r, row) in rows.chunks_exact_mut(row_words).enumerate() {
+            let q = i * CHUNK + r;
+            row[..SALT].copy_from_slice(&salts[q * SALT..][..SALT]);
+            row[SALT..].copy_from_slice(&codeword[q * n_lanes..][..n_lanes]);
+        }
+    });
+    drop(codeword);
+    let hasher = LeafHasher::new(row_words, row_words);
+    let mut leaves = parallel::filled(1 << log_domain, [0u8; OUT_LEN]);
+    tracing::info_span!("Leaves").in_scope(|| {
+        parallel::chunks_mut(&mut leaves, CHUNK, |i, out| {
+            hasher.hash(&salted[i * CHUNK * row_words..][..out.len() * row_words], out)
+        })
+    });
+    let tree = tracing::info_span!("Merkle").in_scope(|| MerkleTree::from_leaves(leaves));
+    ProverData {
+        codeword: salted,
+        row_words,
+        tree,
+        pads,
     }
 }
 
@@ -149,6 +251,7 @@ fn commit_ext(message: &[F192], log_msg_cols: usize, log_lanes: usize, log_inv_r
         codeword,
         row_words,
         tree,
+        pads: Vec::new(),
     }
 }
 
@@ -161,14 +264,53 @@ pub(crate) trait FoldRounds {
     fn fold(&mut self, alpha: F192);
 }
 
-/// Level `level`'s `k` fold rounds: each round's polynomial, then its challenge.
-fn fold_rounds(ps: &mut ProverState, lanes: &mut impl FoldRounds, level: usize, k: usize) {
+/// Level 0's lanes and weight: once its rounds are done, the folded polynomial and the weight.
+pub(crate) trait Level0: FoldRounds {
+    fn finish(self) -> (Vec<F192>, Vec<F192>);
+}
+
+impl Level0 for LaneRounds {
+    fn finish(self) -> (Vec<F192>, Vec<F192>) {
+        LaneRounds::finish(self)
+    }
+}
+
+impl Level0 for Dense {
+    fn finish(self) -> (Vec<F192>, Vec<F192>) {
+        (self.f, self.w)
+    }
+}
+
+/// Level `level`'s `k` fold rounds: each round's polynomial, then its challenge. Returns the challenges.
+fn fold_rounds(ps: &mut ProverState, lanes: &mut impl FoldRounds, level: usize, k: usize) -> Vec<F192> {
+    let mut challenges = Vec::with_capacity(k);
     for round in 0..k {
         let _span = tracing::info_span!("Fold round", level, round).entered();
         let [zero, infinity] = lanes.message();
         ps.add_round_poly(&[zero, F192::ZERO, infinity], false);
-        lanes.fold(ps.sample());
+        let alpha = ps.sample();
+        lanes.fold(alpha);
+        challenges.push(alpha);
     }
+    challenges
+}
+
+/// The paddings (`npad` words per committed lane, lane 0 first) folded as the lanes are by `challenges`, one round
+/// per lane variable: `padfold = sum_u eq(challenges, u) R_u`, `npad` coefficients.
+fn fold_pads(pads: &[F64], npad: usize, challenges: &[F192]) -> Vec<F192> {
+    let lanes = 1 << challenges.len();
+    assert_eq!(pads.len(), lanes * npad);
+    // Coefficient `c` of lane `u` at `c * lanes + u`: a round's pairs are the lanes' low bits.
+    let mut f = vec![F192::ZERO; npad * lanes];
+    for (lane, pad) in pads.chunks_exact(npad).enumerate() {
+        for (c, &word) in pad.iter().enumerate() {
+            f[c * lanes + lane] = F192::from(word);
+        }
+    }
+    for &alpha in challenges {
+        f = fold_pairs(&f, alpha);
+    }
+    f
 }
 
 /// A deeper level's polynomial and weight in the clear, a round's lanes their low index bits: a round's pair `q` is
@@ -220,13 +362,39 @@ fn sample_queries(ps: &mut ProverState, block_len: usize, count: usize) -> Vec<u
     out
 }
 
+/// A zk-mode opening's hiding check on level 0's challenges (`crate::zk_checks`).
+pub(crate) type HidingCheck<'a> = dyn Fn(&[F192]) -> bool + 'a;
+
 /// Prove the weighted claim `<W, f>` on the stack `f` committed in `committed`, `level0` holding its lanes and the
-/// weight `W` as terms. The caller has bound the commitment and every claim the weight batches.
-pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: LaneRounds, committed: ProverData) {
+/// weight `W` (as terms, or written out). The caller has bound the commitment and every claim the weight batches.
+///
+/// A zk-mode opening (`committed` padded) sends `padfold` after level 0's rounds, every message in the clear
+/// (`doc/zk-mode.md`, "The stack's opening in zk mode"). `check`, its hiding check (`crate::zk_checks`), runs on level
+/// 0's challenges once its rounds are done; if it fails the transcript is marked rejected and the caller proves again.
+pub(crate) fn open(
+    ps: &mut ProverState,
+    config: &WhirConfig,
+    mut level0: impl Level0,
+    committed: ProverData,
+    check: Option<&HidingCheck<'_>>,
+) {
     let levels = config.folds.len();
-    fold_rounds(ps, &mut level0, 0, config.folds[0]);
+    let lane_challenges = fold_rounds(ps, &mut level0, 0, config.folds[0]);
+    if let Some(check) = check
+        && !check(&lane_challenges)
+    {
+        crate::zk_checks::note_rejection();
+        ps.reject();
+    }
     // `p`: the folded polynomial; `w`: the weight.
     let (mut p, mut w) = level0.finish();
+    if !committed.pads.is_empty() {
+        let padfold = tracing::info_span!("Padding fold")
+            .in_scope(|| fold_pads(&committed.pads, config.padding, &lane_challenges));
+        #[cfg(test)]
+        let padfold = forge::apply(&mut p, &w, padfold, &lane_challenges, config.log_inv_rates[0]);
+        ps.add_scalars(&padfold);
+    }
     let mut oracle = committed;
     for level in 0..levels {
         if level > 0 {
@@ -275,6 +443,55 @@ pub(crate) fn open(ps: &mut ProverState, config: &WhirConfig, mut level0: LaneRo
         });
     }
 }
+
+/// A forger for the tests: it moves a polynomial `Delta` between a zk-mode opening's `padfold` and folded message, so
+/// as to shift the opening's running claim after level 0's rounds.
+#[cfg(test)]
+pub(crate) mod forge {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// What the forger does to a zk-mode opening on this thread.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Forge {
+        /// The opening then proves its batched target plus `epsilon`, the first claim's weight being one.
+        pub(crate) epsilon: F192,
+        /// `Delta`'s direction in the novel basis: added to `padfold`, and `What_kappa(s)` times it to the folded
+        /// message, so that every row in the subspace `What_kappa` vanishes on still folds to the folded message.
+        pub(crate) direction: Vec<F192>,
+    }
+
+    thread_local! {
+        static FORGE: RefCell<Option<Forge>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn arm(forge: Forge) {
+        FORGE.with(|f| *f.borrow_mut() = Some(forge));
+    }
+
+    /// The rounds' messages were the honest ones for a target `epsilon` lower, so the running claim is the honest one
+    /// plus `epsilon prod_j fc_j`; the forger moves `<w, p>` by as much.
+    pub(super) fn apply(p: &mut [F192], w: &[F192], mut padfold: Vec<F192>, rounds: &[F192], rate: usize) -> Vec<F192> {
+        let Some(forge) = FORGE.with(|f| f.borrow_mut().take()) else {
+            return padfold;
+        };
+        let mu = w.len().ilog2() as usize;
+        let slope: F192 = rounds.iter().copied().product();
+        let shift = verifier::Subspace::new(mu).at(verifier::K(1 << (mu + rate)))[mu];
+        let shift = F192::from(F64(shift.0));
+        let moved: F192 = forge.direction.iter().zip(w).map(|(&d, &w)| w * d).sum();
+        let t = slope * forge.epsilon * (shift * moved).inv();
+        for (j, &d) in forge.direction.iter().enumerate() {
+            padfold[j] += t * d;
+            p[j] += shift * t * d;
+        }
+        padfold
+    }
+}
+
+#[cfg(test)]
+#[path = "whir_hiding.rs"]
+mod hiding_tests;
 
 #[cfg(test)]
 mod tests {
@@ -376,5 +593,246 @@ mod tests {
                 assert_eq!(vals, [want], "k {k}, mu {mu}, position {q}");
             }
         }
+    }
+    fn to_e(v: F192) -> verifier::E {
+        let [c0, c1, c2] = v.to_limbs();
+        verifier::E::new(c0, c1, c2)
+    }
+
+    /// One claim per block of `blocks` (`2^log` words each, laid largest first from 0 on the plain stack), its point,
+    /// its value and the verifier's form of it, on the zk stack's words.
+    #[allow(clippy::type_complexity)]
+    fn block_claims(
+        rng: &mut StdRng,
+        stack: &verifier::zk::ZkStack,
+        blocks: &[(usize, usize)],
+        data: &[F64],
+    ) -> (Vec<StackClaim>, Vec<verifier::E>, Vec<(u64, Vec<verifier::E>)>) {
+        let claims: Vec<StackClaim> = blocks
+            .iter()
+            .map(|&(offset, vars)| StackClaim {
+                offset: stack.physical(offset as u64) as usize,
+                low_point: (0..vars).map(|_| rng.random()).collect(),
+            })
+            .collect();
+        let values = blocks
+            .iter()
+            .zip(&claims)
+            .map(|(&(offset, vars), claim)| {
+                to_e(primitives::multilinear::mle_eval_par(
+                    &data[offset..][..1 << vars],
+                    &claim.low_point,
+                ))
+            })
+            .collect();
+        let points = claims
+            .iter()
+            .map(|claim| (claim.offset as u64, claim.low_point.iter().map(|&v| to_e(v)).collect()))
+            .collect();
+        (claims, values, points)
+    }
+
+    /// A zk stack's commitment and opening verify, and refuse a wrong value, where the lane map moves the plain blocks
+    /// around the uniform lanes and the key block grows the stack past the plain one's size: a block of half the plain
+    /// stack, six blocks with a key block of five lanes, and a key block of three lanes in a run of four (the
+    /// independent review's).
+    #[test]
+    fn a_zk_opening_round_trips_on_a_grown_stack() {
+        let log_inv_rate = 2usize;
+        let mut rng = StdRng::seed_from_u64(0xABCD);
+        let cases: [(Vec<usize>, usize, usize); 3] = [
+            (vec![15, 10], 16, 3000),
+            (vec![14, 14, 13, 12, 10, 10], 16, 5000),
+            (vec![12, 12], 16, 3 << 10),
+        ];
+        let mut grown = 0;
+        for (blocks, plain_log, key_words) in cases {
+            let stack = verifier::zk::zk_stack(&blocks, plain_log, key_words, log_inv_rate).unwrap();
+            grown += usize::from(stack.stack_log > plain_log);
+            let placed: usize = blocks.iter().map(|&b| 1usize << b).sum();
+            let data: Vec<F64> = (0..placed).map(|_| rng.random()).collect();
+            let keys: Vec<F64> = (0..key_words).map(|_| rng.random()).collect();
+            let plain: Vec<(usize, usize)> = blocks
+                .iter()
+                .scan(0usize, |offset, &b| {
+                    let at = *offset;
+                    *offset += 1 << b;
+                    Some((at, b))
+                })
+                .collect();
+            let (claims, values, points) = block_claims(&mut rng, &stack, &plain, &data);
+            let mut ps = ProverState::new([0; 4], [0; 4]);
+            let mut zk_rng = verifier::zk::ZkStream::new([9; 32]);
+            let committed = crate::stack_open::commit_zk(&mut ps, &data, &keys, &stack, log_inv_rate, &mut zk_rng);
+            let ring = RingSwitchOpen {
+                offset: 0,
+                points: Vec::new(),
+            };
+            let map = crate::stack_open::RingMap([F192::ZERO; crate::ring_switch::DEGREE_E]);
+            crate::stack_open::open_zk(&mut ps, committed, &claims, &ring, map, |_| Vec::new());
+            let proof = ps.into_proof();
+            let verify = |values: &[verifier::E]| {
+                verifier::verify_zk_point_opening(&proof, &stack, log_inv_rate, &points, values)
+            };
+            assert_eq!(verify(&values), Ok(()), "blocks {blocks:?}");
+            let mut wrong = values.clone();
+            wrong[1] += verifier::E::new(1, 0, 0);
+            assert!(verify(&wrong).is_err(), "blocks {blocks:?}");
+        }
+        assert!(grown > 0, "a case grows the stack");
+    }
+
+    /// A zk-mode opening's level-0 check must pin `padfold` and the folded message apart (Lemma U): a forger that
+    /// moves a polynomial `Delta` into `padfold` and `What_kappa(s) Delta` into the folded message keeps every row of
+    /// the subspace `What_kappa` vanishes on, and moves the running claim to any value; the other rows refuse it, for
+    /// `Delta = X_0`, a random `Delta` of a few coefficients and one as long as `padfold`, in the zk stack's one
+    /// opening (`open_zk`, in the clear), on data moved around its uniform lanes and a key block.
+    #[test]
+    fn a_zk_opening_refuses_a_value_moved_between_its_parts() {
+        let log_inv_rate = 2usize;
+        let mut rng = StdRng::seed_from_u64(0xF09E);
+        // Five lanes of data, one block spanning two lanes, and a key block.
+        let lane_vars = 10;
+        let stack = verifier::zk::zk_stack(&[lane_vars + 1, lane_vars + 1, lane_vars], 16, 3000, log_inv_rate).unwrap();
+        assert_eq!(stack.stack_log, 16);
+        let npad = verifier::derive_zk_config(stack.stack_log, log_inv_rate)
+            .unwrap()
+            .padding;
+        let lane = 1usize << lane_vars;
+        let data: Vec<F64> = (0..5 * lane).map(|_| rng.random()).collect();
+        let keys: Vec<F64> = (0..3000).map(|_| rng.random()).collect();
+        // A claim on the two-lane block and one on the last lane, both on the plain stack's words.
+        let plain: Vec<(usize, usize)> = vec![(0, lane_vars + 1), (4 * lane, lane_vars)];
+        let (claims, values, points) = block_claims(&mut rng, &stack, &plain, &data);
+        let prove = |forge: Option<forge::Forge>| {
+            let mut ps = ProverState::new([0; 4], [0; 4]);
+            let mut zk_rng = verifier::zk::ZkStream::new([7; 32]);
+            let committed = crate::stack_open::commit_zk(&mut ps, &data, &keys, &stack, log_inv_rate, &mut zk_rng);
+            if let Some(forge) = forge {
+                forge::arm(forge);
+            }
+            let ring = RingSwitchOpen {
+                offset: 0,
+                points: Vec::new(),
+            };
+            let map = crate::stack_open::RingMap([F192::ZERO; crate::ring_switch::DEGREE_E]);
+            // No key claims: the weight on the keys is zero, and the two key claims' powers go unused.
+            crate::stack_open::open_zk(&mut ps, committed, &claims, &ring, map, |_| Vec::new());
+            ps.into_proof()
+        };
+        let verify = |proof: &[u8], values: &[verifier::E]| {
+            verifier::verify_zk_point_opening(proof, &stack, log_inv_rate, &points, values)
+        };
+        let epsilon = F192::from_limbs([3, 5, 7]);
+        let mut forged_values = values.clone();
+        forged_values[0] += to_e(epsilon);
+        assert_eq!(verify(&prove(None), &values), Ok(()), "the honest opening");
+        let mut random = |len: usize| (0..len).map(|_| rng.random()).collect::<Vec<F192>>();
+        let directions = [vec![F192::ONE], random(INITIAL_FOLDING_FACTOR), random(npad)];
+        for direction in directions {
+            let len = direction.len();
+            let forged = prove(Some(forge::Forge { epsilon, direction }));
+            for values in [&values, &forged_values] {
+                assert!(verify(&forged, values).is_err(), "Delta of {len} coefficients");
+            }
+        }
+    }
+
+    /// The padding multiplier `M(x) = What_kappa(x + s)`, `s = 2^log_domain`, from the verifier's subspace
+    /// polynomials.
+    pub(super) fn pad_factor(subspace: &Subspace, kappa: usize, log_domain: usize, x: usize) -> F64 {
+        F64(subspace.at(verifier::K(x as u64 | 1 << log_domain))[kappa].0)
+    }
+
+    /// The rank over `K` of the rows of `m`, `K` matrices being rows of words.
+    pub(super) fn rank(mut m: Vec<Vec<F64>>) -> usize {
+        let mut rank = 0;
+        for col in 0..m.first().map_or(0, Vec::len) {
+            let Some(pivot) = (rank..m.len()).find(|&r| m[r][col] != F64::ZERO) else {
+                continue;
+            };
+            m.swap(rank, pivot);
+            let inv = m[rank][col].inv();
+            let row = m[rank].clone();
+            for (r, other) in m.iter_mut().enumerate() {
+                if r != rank && other[col] != F64::ZERO {
+                    let factor = other[col] * inv;
+                    for (o, &v) in other.iter_mut().zip(&row) {
+                        *o += factor * v;
+                    }
+                }
+            }
+            rank += 1;
+        }
+        rank
+    }
+
+    /// A padded lane's codeword is its plain one plus `What_kappa(x + s)` times the padding's novel-basis polynomial,
+    /// at every point of the domain: the high-rate encode of the short padding message is its evaluation there. The
+    /// row is behind its salt.
+    #[test]
+    fn padded_codeword_adds_the_shifted_padding() {
+        let mut rng = StdRng::seed_from_u64(0x9AD);
+        let n_lanes = 1usize << INITIAL_FOLDING_FACTOR;
+        for (log_n, log_inv_rate, npad) in [(16usize, 1usize, 60usize), (17, 2, 113), (16, 3, 5)] {
+            let kappa = log_n - INITIAL_FOLDING_FACTOR;
+            let message: Vec<F64> = (0..n_lanes << kappa).map(|_| rng.random()).collect();
+            let pads: Vec<F64> = (0..n_lanes * npad).map(|_| rng.random()).collect();
+            let plain = super::commit(&message, log_n, log_inv_rate);
+            let log_domain = kappa + log_inv_rate;
+            let salt = verifier::zk::SALT_WORDS;
+            let salts: Vec<F64> = (0..salt << log_domain).map(|_| rng.random()).collect();
+            let padded = commit_padded(&message, log_n, log_inv_rate, pads.clone(), &salts);
+            let subspace = Subspace::new(kappa);
+            for q in (0..12).map(|_| rng.random_range(0..1usize << log_domain)) {
+                let what = novel_basis_at(&subspace, q);
+                let factor = pad_factor(&subspace, kappa, log_domain, q);
+                for t in 0..n_lanes {
+                    // Lane t of a row is message block n_lanes - 1 - t.
+                    let pad = &pads[(n_lanes - 1 - t) * npad..][..npad];
+                    let pad: Vec<F192> = pad.iter().map(|&w| F192::from(w)).collect();
+                    let want = F192::from(plain.row(q)[t]) + novel_sum_at(&pad, &what).mul_base(factor);
+                    assert_eq!(
+                        F192::from(padded.row(q)[salt + t]),
+                        want,
+                        "log_n {log_n}, row {q}, lane {t}"
+                    );
+                }
+                assert_eq!(padded.row(q)[..salt], salts[salt * q..][..salt]);
+            }
+        }
+    }
+
+    /// The padding hides a lane's opened symbols: at `q <= npad` distinct points, the map from the padding to the
+    /// symbols is onto `K^q` (Lemma K'1's interpolation), so the symbols are uniform whatever the data. Every point has
+    /// a nonzero factor, those in the subspace `What_kappa` vanishes on included; without the shift `s`, they would be
+    /// unmasked.
+    #[test]
+    fn padding_maps_onto_the_opened_symbols() {
+        for (log_n, log_inv_rate) in [(17usize, 1usize), (20, 2), (18, 4)] {
+            let config = verifier::derive_zk_config(log_n, log_inv_rate).unwrap();
+            let (npad, t) = (config.padding, config.queries[0]);
+            let kappa = log_n - INITIAL_FOLDING_FACTOR;
+            let log_domain = kappa + log_inv_rate;
+            let subspace = Subspace::new(kappa);
+            // The worst points: the first `t`, inside the subspace `What_kappa` vanishes on.
+            let rows: Vec<Vec<F64>> = (0..t)
+                .map(|q| {
+                    let what = novel_basis_at(&subspace, q);
+                    let factor = pad_factor(&subspace, kappa, log_domain, q);
+                    assert_ne!(factor, F64::ZERO, "point {q}");
+                    (0..npad).map(|j| factor * novel_x(j, &what)).collect()
+                })
+                .collect();
+            assert_eq!(rank(rows), t, "log_n {log_n}, rate {log_inv_rate}");
+        }
+    }
+
+    /// `X_j(x)`, Annex D's novel basis, from `What_i(x)`.
+    pub(super) fn novel_x(j: usize, what: &[F64]) -> F64 {
+        what.iter()
+            .enumerate()
+            .filter(|(i, _)| (j >> i) & 1 == 1)
+            .fold(F64(1), |acc, (_, &w)| acc * w)
     }
 }
