@@ -322,7 +322,7 @@ pub fn table_sumcheck<V: Value>(
             let n_constraints = table.n_constraints();
             let summand = dot(
                 &constraint_powers[cursor..cursor + n_constraints],
-                &V::constraints(table, evaluations),
+                &table.constraints.at(evaluations),
             );
             let form_values: Vec<V> = forms.iter().map(|form| form.evaluate(evaluations)).collect();
             terminal += (summand + dot(form_powers, &form_values)) * weight;

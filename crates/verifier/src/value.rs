@@ -4,7 +4,6 @@
 
 use crate::VerifierError;
 use crate::field::E;
-use crate::layout::Table;
 use crate::zk::record::Sym;
 use std::fmt::Debug;
 use std::iter::{Product, Sum};
@@ -29,8 +28,6 @@ pub trait Value:
     fn require_nonzero(self, error: VerifierError) -> Result<(), VerifierError>;
     /// The value a scalar `sent` stands for: itself, or the sent value plus its key, the `key`-th, if hidden.
     fn read(sent: E, key: Option<usize>) -> Self;
-    /// The table's constraints at its columns' values.
-    fn constraints(table: &Table, columns: &[Self]) -> Vec<Self>;
     /// Its value, when public.
     fn public(self) -> Option<E>;
 }
@@ -50,10 +47,6 @@ impl Value for E {
 
     fn read(sent: E, _key: Option<usize>) -> Self {
         sent
-    }
-
-    fn constraints(table: &Table, columns: &[Self]) -> Vec<Self> {
-        (table.constraints)(columns)
     }
 
     fn public(self) -> Option<E> {
@@ -79,10 +72,6 @@ impl Value for Sym {
             Some(key) => crate::zk::record::hidden(sent, key),
             None => Sym::Const(sent),
         }
-    }
-
-    fn constraints(table: &Table, columns: &[Self]) -> Vec<Self> {
-        (table.recorded_constraints)(columns)
     }
 
     fn public(self) -> Option<E> {
