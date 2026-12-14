@@ -754,7 +754,9 @@ mod tests {
             for _ in 0..ROWS {
                 let row: Vec<F192> = (0..ours.n_committed_columns()).map(|_| rng.random()).collect();
                 let lifted: Vec<E> = row.iter().map(|&v| to_e(v)).collect();
-                let folded = (theirs.constraints)(&lifted)
+                let folded = theirs
+                    .constraints
+                    .at(&lifted)
                     .into_iter()
                     .zip(&pows)
                     .fold(E::ZERO, |acc, (c, &w)| acc + to_e(w) * c);
