@@ -8,4 +8,8 @@ description = "Portable single-threaded verifier for leanVM execution proofs: st
 [lints]
 workspace = true
 
+[features]
+# Test-only entry points for the provers' tests (`verify_zk_point_opening`); never enable in production.
+test-hooks = []
+
 [dependencies]
