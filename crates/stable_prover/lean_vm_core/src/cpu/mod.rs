@@ -53,7 +53,9 @@ pub enum ProveError {
     /// `2^MIN_STACKED_LOG..=2^MAX_STACKED_LOG` every verifier accepts
     WitnessOutOfRange { log_committed: usize },
     /// A zk-mode proof's public challenges failed a hiding check (`pcs::zk_checks`) at every one of `attempts`
-    /// attempts, each from fresh randomness. Each attempt fails with probability below `2^-49`.
+    /// attempts, each from fresh randomness. K'2 (which gives K'1) fails an attempt with probability at most
+    /// `18 / 2^64`, and Lemma S's and the group claim's checks with at most `5 / |E|`; K'3 has no a priori bound, only
+    /// the shape-space test and the measured rate (`doc/zk-mode.md`, sections 3.7, 4.9 and 6).
     ZkChallengesRejected { attempts: usize },
     /// The stack's opening would batch `claims` claims, more than the `MAX_STACKED_CLAIMS` every verifier accepts: in
     /// zk mode, the plain claims and the row, mask and group claims.
