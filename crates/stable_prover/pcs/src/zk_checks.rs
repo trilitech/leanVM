@@ -491,18 +491,54 @@ pub(crate) fn secret_words(stack: &ZkStack, data_words: usize, key_words: usize)
     runs
 }
 
-/// The zk opening's checks, K'2 (which gives K'1) and K'3, once level 0's rounds are done.
-pub(crate) fn zk_opening_ok(opening: &Opening<'_>) -> bool {
-    if !uniform_lanes_span_e(opening.fc) {
-        return false;
-    }
+/// The shown map of a zk opening whose level 0 rounds are done.
+fn shown_map(opening: &Opening<'_>) -> ShownMap {
     let group: Vec<Vec<F192>> = (opening.group.points.iter().zip(&opening.group.scales))
         .map(|(point, &c)| {
             let scale = opening.group_scale * c;
             eq_table_serial(point).into_iter().map(|e| scale * e).collect()
         })
         .collect();
-    let shown = ShownMap::new(opening.weight, group, opening.ood, opening.fc);
+    ShownMap::new(opening.weight, group, opening.ood, opening.fc)
+}
+
+/// Whether the zk opening checks [`assert_shown`]: in a debug build, in this crate's tests and the provers' (feature
+/// `test-hooks`). It costs a pass over the stack and keeps the message until level 0's rounds are done.
+pub(crate) const CHECK_SHOWN: bool = cfg!(any(test, debug_assertions, feature = "test-hooks"));
+
+/// Ties [`ShownMap`] to the prover: `sum_word f[word] unit(word)` over the zk stack's words `message` is `sent`, the
+/// shown values as sent (each round's `h_j(0)` and `X^2` coefficient, then `mu` times the group claim's batching
+/// power, which [`ShownMap`] folds into its group weights, then `y_0`). K'3 computes on the map, so a map that is
+/// not what level 0 shows would check the wrong predicate.
+pub(crate) fn assert_shown(opening: &Opening<'_>, message: &[F64], sent: &[F192]) {
+    let shown = shown_map(opening);
+    let lane = message.len() / LANES;
+    let per_lane = parallel::map_collect(LANES, |u| {
+        let mut t = [F192::ZERO; SHOWN_VALUES];
+        for (c, &f) in message[u * lane..][..lane].iter().enumerate() {
+            if f != F64::ZERO {
+                for (x, y) in t.iter_mut().zip(shown.unit(u, c)) {
+                    *x += y.mul_base(f);
+                }
+            }
+        }
+        t
+    });
+    let total = per_lane.iter().fold([F192::ZERO; SHOWN_VALUES], |mut acc, t| {
+        for (a, &b) in acc.iter_mut().zip(t) {
+            *a += b;
+        }
+        acc
+    });
+    assert_eq!(&total[..], sent, "the shown map is not what level 0 sent");
+}
+
+/// The zk opening's checks, K'2 (which gives K'1) and K'3, once level 0's rounds are done.
+pub(crate) fn zk_opening_ok(opening: &Opening<'_>) -> bool {
+    if !uniform_lanes_span_e(opening.fc) {
+        return false;
+    }
+    let shown = shown_map(opening);
     let claims = opening.weights.public();
     let secret = opening.secret_words();
     kernel_hides(&Level0View {

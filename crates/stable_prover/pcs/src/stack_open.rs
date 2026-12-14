@@ -16,6 +16,8 @@
 //! `thm:rbr`). The caller bound every claim's slices and value through the transcript already, so none is observed
 //! here. `W` stays factored (`basis`), and level 0's fold rounds run on its terms (`whir_lanes`).
 
+use std::cell::RefCell;
+
 use primitives::field::{F64, F192, powers};
 use primitives::multilinear::mle_eval_par;
 use primitives::transcript::ProverState;
@@ -62,6 +64,8 @@ pub struct Committed {
     log_n: usize,
     log_inv_rate: usize,
     ood: StackClaim,
+    /// The OOD answer sent, the stack's MLE at the OOD point.
+    ood_value: F192,
     /// A zk-mode commitment's message and layout: the zk stack's words (the data and the keys in their lanes, the
     /// uniform lanes, zero elsewhere), which [`open_zk`] folds.
     zk: Option<(Vec<F64>, ZkStack, usize)>,
@@ -73,12 +77,14 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
     let prover_data = whir::commit(stack, log_n, log_inv_rate);
     ps.add_root(&prover_data.root());
     let low_point = ps.sample_vec(log_n);
-    ps.add_scalar(tracing::info_span!("OOD").in_scope(|| mle_eval_par(stack, &low_point)));
+    let ood_value = tracing::info_span!("OOD").in_scope(|| mle_eval_par(stack, &low_point));
+    ps.add_scalar(ood_value);
     Committed {
         prover_data,
         log_n,
         log_inv_rate,
         ood: StackClaim { offset: 0, low_point },
+        ood_value,
         zk: None,
     }
 }
@@ -119,12 +125,14 @@ pub fn commit_zk(
     let prover_data = whir::commit_padded(&message, log_n, log_inv_rate, pads, &salts);
     ps.add_root(&prover_data.root());
     let low_point = ps.sample_vec(log_n);
-    ps.add_scalar(tracing::info_span!("OOD").in_scope(|| mle_eval_par(&message, &low_point)));
+    let ood_value = tracing::info_span!("OOD").in_scope(|| mle_eval_par(&message, &low_point));
+    ps.add_scalar(ood_value);
     Committed {
         prover_data,
         log_n,
         log_inv_rate,
         ood: StackClaim { offset: 0, low_point },
+        ood_value,
         zk: Some((message, zk.clone(), stack.len())),
     }
 }
@@ -142,6 +150,7 @@ pub fn ring_map(ps: &mut ProverState) -> RingMap {
 pub(crate) struct GroupClaim {
     pub(crate) points: Vec<Vec<F192>>,
     pub(crate) scales: Vec<F192>,
+    pub(crate) value: F192,
 }
 
 fn group_claim(ps: &mut ProverState, message: &[F64], log_n: usize) -> GroupClaim {
@@ -152,7 +161,7 @@ fn group_claim(ps: &mut ProverState, message: &[F64], log_n: usize) -> GroupClai
         acc + c * mle_eval_par(&message[lane << lane_vars..][..1 << lane_vars], point)
     });
     ps.add_scalar(value);
-    GroupClaim { points, scales }
+    GroupClaim { points, scales, value }
 }
 
 /// Open a zk stack (`commit_zk`) in the clear (`doc/zk-mode.md`, "The stack's opening in zk mode"): the group claim,
@@ -173,6 +182,7 @@ pub fn open_zk(
         log_n,
         log_inv_rate,
         ood,
+        ood_value,
         zk,
     } = committed;
     let Some((message, zk, data_words)) = zk else {
@@ -215,22 +225,58 @@ pub fn open_zk(
         f: transpose(&|i| F192::from(message[i])),
         w: transpose(&|i| dense[i]),
     };
-    drop(message);
+    // Kept only for the check that the shown map gives the values sent.
+    let message = zk_checks::CHECK_SHOWN.then_some(message);
+    let rounds = RefCell::new(Vec::with_capacity(INITIAL_FOLDING_FACTOR));
     let check = |challenges: &[F192]| {
-        !zk_checks::forced()
-            && zk_checks::zk_opening_ok(&zk_checks::Opening {
-                stack: &zk,
-                weights: &weights,
-                weight: &dense,
-                group_scale,
-                group: &group,
-                ood: &ood.low_point,
-                data_words,
-                key_words: key_words_len,
-                fc: challenges,
-            })
+        let opening = zk_checks::Opening {
+            stack: &zk,
+            weights: &weights,
+            weight: &dense,
+            group_scale,
+            group: &group,
+            ood: &ood.low_point,
+            data_words,
+            key_words: key_words_len,
+            fc: challenges,
+        };
+        if let Some(message) = &message {
+            let sent: Vec<F192> = (rounds.borrow().iter().flatten().copied())
+                .chain([group_scale * group.value, ood_value])
+                .collect();
+            zk_checks::assert_shown(&opening, message, &sent);
+        }
+        !zk_checks::forced() && zk_checks::zk_opening_ok(&opening)
+    };
+    let level0 = Sent {
+        lanes: level0,
+        messages: &rounds,
     };
     whir::open(ps, &config, level0, prover_data, Some(&check));
+}
+
+/// Level 0's lanes, keeping each round's message as it is sent, for [`zk_checks::assert_shown`].
+struct Sent<'a, L> {
+    lanes: L,
+    messages: &'a RefCell<Vec<[F192; 2]>>,
+}
+
+impl<L: whir::FoldRounds> whir::FoldRounds for Sent<'_, L> {
+    fn message(&mut self) -> [F192; 2] {
+        let message = self.lanes.message();
+        self.messages.borrow_mut().push(message);
+        message
+    }
+
+    fn fold(&mut self, alpha: F192) {
+        self.lanes.fold(alpha);
+    }
+}
+
+impl<L: whir::Level0> whir::Level0 for Sent<'_, L> {
+    fn finish(self) -> (Vec<F192>, Vec<F192>) {
+        self.lanes.finish()
+    }
 }
 
 /// Open the committed stack at every point claim, then the OOD sample's, and every ring-switched claim, in one WHIR
@@ -250,6 +296,7 @@ pub fn open(
         log_n,
         log_inv_rate,
         ood,
+        ood_value: _,
         zk,
     } = committed;
     assert!(zk.is_none(), "a zk stack opens with open_zk");
