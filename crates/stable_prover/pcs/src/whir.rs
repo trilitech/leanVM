@@ -611,6 +611,81 @@ mod tests {
         }
     }
 
+    /// A zk stack's commitment and opening verify, and refuse a wrong value, where the lane map moves the plain blocks
+    /// around the uniform lanes and the key block grows the stack past the plain one's size: a block of half the plain
+    /// stack, six blocks with a key block of five lanes, and a key block of three lanes in a run of four (the
+    /// independent review's).
+    #[test]
+    fn a_zk_opening_round_trips_on_a_grown_stack() {
+        let log_inv_rate = 2usize;
+        let mut rng = StdRng::seed_from_u64(0xABCD);
+        let to_e = |v: F128| {
+            let [c0, c1] = v.to_limbs();
+            verifier::E::new(c0, c1)
+        };
+        let cases: [(Vec<usize>, usize, usize); 3] = [
+            (vec![15, 10], 16, 3000),
+            (vec![14, 14, 13, 12, 10, 10], 16, 5000),
+            (vec![12, 12], 16, 3 << 10),
+        ];
+        let mut grown = 0;
+        for (blocks, plain_log, key_words) in cases {
+            let stack = verifier::zk::zk_stack(&blocks, plain_log, key_words, log_inv_rate).unwrap();
+            grown += usize::from(stack.stack_log > plain_log);
+            let placed: usize = blocks.iter().map(|&b| 1usize << b).sum();
+            let data: Vec<F64> = (0..placed).map(|_| rng.random()).collect();
+            let keys: Vec<F64> = (0..key_words).map(|_| rng.random()).collect();
+            // One claim per block, on the plain stack's words, the blocks laid largest first from 0.
+            let plain: Vec<(usize, usize)> = blocks
+                .iter()
+                .scan(0usize, |offset, &b| {
+                    let at = *offset;
+                    *offset += 1 << b;
+                    Some((at, b))
+                })
+                .collect();
+            let claims: Vec<StackClaim> = plain
+                .iter()
+                .map(|&(offset, vars)| StackClaim {
+                    offset: stack.physical(offset as u64) as usize,
+                    low_point: (0..vars).map(|_| rng.random()).collect(),
+                })
+                .collect();
+            let values: Vec<verifier::E> = plain
+                .iter()
+                .zip(&claims)
+                .map(|(&(offset, vars), claim)| {
+                    to_e(primitives::multilinear::mle_eval_par(
+                        &data[offset..][..1 << vars],
+                        &claim.low_point,
+                    ))
+                })
+                .collect();
+            let points: Vec<(u64, Vec<verifier::E>)> = claims
+                .iter()
+                .map(|claim| (claim.offset as u64, claim.low_point.iter().map(|&v| to_e(v)).collect()))
+                .collect();
+            let mut ps = ProverState::new([0; 4], [0; 4]);
+            let mut zk_rng = verifier::zk::ZkStream::new([9; 32]);
+            let committed = crate::stack_open::commit_zk(&mut ps, &data, &keys, &stack, log_inv_rate, &mut zk_rng);
+            let ring = RingSwitchOpen {
+                offset: 0,
+                points: Vec::new(),
+            };
+            let map = crate::stack_open::RingMap([F128::ZERO; crate::ring_switch::DEGREE_E]);
+            crate::stack_open::open_zk(&mut ps, committed, &claims, &ring, map, |_| Vec::new());
+            let proof = ps.into_proof();
+            let verify = |values: &[verifier::E]| {
+                verifier::verify_zk_point_opening(&proof, &stack, log_inv_rate, &points, values)
+            };
+            assert_eq!(verify(&values), Ok(()), "blocks {blocks:?}");
+            let mut wrong = values.clone();
+            wrong[1] += verifier::E::new(1, 0);
+            assert!(verify(&wrong).is_err(), "blocks {blocks:?}");
+        }
+        assert!(grown > 0, "a case grows the stack");
+    }
+
     /// A zk-mode opening's level-0 check must pin the high part and `padfold` apart. The review of `3193114e28` found
     /// that moving a polynomial `Delta` of the high part's degree into both, and `What_mu(s) Delta` into the low part,
     /// left every corrected row unchanged while it moved the running claim, so the opening proved any value

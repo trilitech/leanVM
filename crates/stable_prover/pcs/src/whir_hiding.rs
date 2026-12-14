@@ -52,6 +52,8 @@ pub(super) struct Model {
     pub(super) roles: [Role; LANES],
     /// Claims of random weight on the data words.
     pub(super) data_claims: usize,
+    /// Instead, claims shaped as a proof's ([`ClaimBlocks`]).
+    pub(super) claim_blocks: Option<ClaimBlocks>,
     /// Whether those claims' values are public.
     pub(super) public_claims: bool,
     /// The group claim's aligned slice, `(first lane, log2 lanes)`.
@@ -63,7 +65,22 @@ pub(super) struct Model {
     pub(super) npad: usize,
 }
 
+/// Claims shaped as a zk proof's: claim `i` is `eq(p_i, .)` on the words of each lane of `blocks[i]` (a column's
+/// block), times a random scalar per lane, plus random weights on the `keys` lanes (its value's key part, pulled back
+/// onto the key block).
+#[derive(Clone, Debug)]
+pub(super) struct ClaimBlocks {
+    pub(super) blocks: Vec<Vec<usize>>,
+    pub(super) keys: Vec<usize>,
+}
+
 impl Model {
+    fn claims(&self) -> usize {
+        self.claim_blocks
+            .as_ref()
+            .map_or(self.data_claims, |claims| claims.blocks.len())
+    }
+
     fn committed(&self, lane: usize) -> bool {
         self.roles[lane] != Role::Absent
     }
@@ -76,19 +93,35 @@ impl Model {
         let words = lane * LANES;
         let z0: Vec<F128> = (0..kappa + INITIAL_FOLDING_FACTOR).map(|_| e()).collect();
         let eq_z0 = eq_table(&z0);
-        let claim_weights: Vec<Vec<F128>> = (0..self.data_claims)
-            .map(|_| {
-                (0..words)
-                    .map(|i| {
-                        if self.roles[i / lane] == Role::Data {
-                            e()
-                        } else {
-                            F128::ZERO
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
+        let claim_weights: Vec<Vec<F128>> = match &self.claim_blocks {
+            None => (0..self.data_claims)
+                .map(|_| {
+                    (0..words)
+                        .map(|i| {
+                            if self.roles[i / lane] == Role::Data {
+                                e()
+                            } else {
+                                F128::ZERO
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+            Some(ClaimBlocks { blocks, keys }) => blocks
+                .iter()
+                .map(|block| {
+                    let eq = eq_table(&(0..kappa).map(|_| e()).collect::<Vec<_>>());
+                    let scale: Vec<F128> = (0..LANES).map(|_| e()).collect();
+                    (0..words)
+                        .map(|i| match i / lane {
+                            l if block.contains(&l) => scale[l] * eq[i % lane],
+                            l if keys.contains(&l) => e(),
+                            _ => F128::ZERO,
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
         let lanes_group = self.group_lanes.as_ref().map(|lanes| {
             let eq = eq_table(&(0..kappa).map(|_| e()).collect::<Vec<_>>());
             let scale: Vec<F128> = (0..LANES).map(|_| e()).collect();
@@ -109,7 +142,7 @@ impl Model {
                 (first * lane, eq_table(&p))
             })
         });
-        let lambdas: Vec<F128> = (0..self.data_claims + 2).map(|_| e()).collect();
+        let lambdas: Vec<F128> = (0..self.claims() + 2).map(|_| e()).collect();
         let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
             .map(|_| FoldChallenges { alpha: e(), beta: e() })
             .collect();
@@ -230,7 +263,7 @@ impl Model {
                 pads[l * self.npad + j] = F64::ONE;
                 out.extend(limbs(&fold_pads(&pads, self.npad, &challenges)));
             }
-            (out, vec![F64::ZERO; 2 * self.data_claims])
+            (out, vec![F64::ZERO; 2 * self.claims()])
         };
 
         let (mut random, mut data, mut public) = (Vec::new(), Vec::new(), Vec::new());
@@ -253,7 +286,7 @@ impl Model {
             }
         }
         let public_rank = if self.public_claims { rank(public) } else { 0 };
-        let p_words = 2 * self.data_claims;
+        let p_words = 2 * self.claims();
         let full: Vec<Vec<F64>> = random
             .iter()
             .map(|c| [c.clone(), vec![F64::ZERO; p_words]].concat())
@@ -312,6 +345,7 @@ fn clear_model(kappa: usize, roles: [Role; LANES], group: Option<Vec<usize>>, sl
         kappa,
         roles,
         data_claims: 3,
+        claim_blocks: None,
         public_claims: true,
         group_claim: slice,
         group_lanes: group,
@@ -400,6 +434,7 @@ fn the_hidden_stack_opening_hid_its_data() {
         kappa: 5,
         roles: two_commitment_roles(d),
         data_claims: 2,
+        claim_blocks: None,
         public_claims: false,
         group_claim: None,
         group_lanes: None,
@@ -419,8 +454,15 @@ fn the_hidden_stack_opening_hid_its_data() {
 /// The zk opening at a real size, on the kernel of its folded lane: what the tables, the group claim's value and the
 /// OOD answer show of the lanes' words of coefficient below `t` that the folded lane does not. Returns the rank of the
 /// uniform lanes' map onto the folded lane, the `K`-rank of (tables, group value, OOD) on the uniform lanes' kernel,
-/// and the same on the kernel of every lane with the claims' values zero.
-fn zk_kernel_ranks(kappa: usize, t: usize, powers: bool, rng: &mut StdRng) -> (usize, usize, usize) {
+/// and the same on the kernel of every lane with the claims' values zero. The claims are three of random weight on
+/// every data lane, or, given `blocks`, shaped as a proof's ([`ClaimBlocks`]).
+fn zk_kernel_ranks(
+    kappa: usize,
+    t: usize,
+    powers: bool,
+    blocks: Option<&ClaimBlocks>,
+    rng: &mut StdRng,
+) -> (usize, usize, usize) {
     let mut e = || F128::from_limbs([rng.random(), rng.random()]);
     let challenges: Vec<FoldChallenges> = (0..INITIAL_FOLDING_FACTOR)
         .map(|_| FoldChallenges { alpha: e(), beta: e() })
@@ -438,19 +480,36 @@ fn zk_kernel_ranks(kappa: usize, t: usize, powers: bool, rng: &mut StdRng) -> (u
         }
     };
     let data = |u: usize| !uniform.contains(&u);
-    // Three claims of random weight on the data's low coefficients, lanes interleaved.
-    let claims: Vec<Vec<F128>> = (0..3)
-        .map(|_| {
-            (0..len)
-                .map(|j| if data(j % LANES) { e() } else { F128::ZERO })
-                .collect()
-        })
-        .collect();
+    // The claims' weights on the low coefficients, lanes interleaved.
+    let claims: Vec<Vec<F128>> = match blocks {
+        None => (0..3)
+            .map(|_| {
+                (0..len)
+                    .map(|j| if data(j % LANES) { e() } else { F128::ZERO })
+                    .collect()
+            })
+            .collect(),
+        Some(ClaimBlocks { blocks, keys }) => blocks
+            .iter()
+            .map(|block| {
+                let p: Vec<F128> = (0..kappa).map(|_| e()).collect();
+                let scale: Vec<F128> = (0..LANES).map(|_| e()).collect();
+                (0..len)
+                    .map(|j| match (j / LANES, j % LANES) {
+                        (c, u) if block.contains(&u) => scale[u] * crate::zk_checks::eq_at(&p, c),
+                        (_, u) if keys.contains(&u) => e(),
+                        _ => F128::ZERO,
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    let n = claims.len();
     let lambda: Vec<F128> = if powers {
         let l = e();
-        primitives::field::powers(l, 5)
+        primitives::field::powers(l, n + 2)
     } else {
-        (0..5).map(|_| e()).collect()
+        (0..n + 2).map(|_| e()).collect()
     };
     let eq_at = crate::zk_checks::eq_at;
     let weight: Vec<F128> = (0..len)
@@ -458,7 +517,7 @@ fn zk_kernel_ranks(kappa: usize, t: usize, powers: bool, rng: &mut StdRng) -> (u
             let (c, u) = (j / LANES, j % LANES);
             let index = (u << kappa) + c;
             (claims.iter().zip(&lambda)).fold(
-                lambda[3] * eq_at(&z0, index) + lambda[4] * group_at(u, c),
+                lambda[n] * eq_at(&z0, index) + lambda[n + 1] * group_at(u, c),
                 |w, (c, &l)| w + l * c[j],
             )
         })
@@ -514,11 +573,98 @@ fn the_zk_opening_hides_at_real_sizes() {
     let mut rng = StdRng::seed_from_u64(0xA11);
     for kappa in [10usize, 12] {
         for powers in [true, false] {
-            let (base, random, both) = zk_kernel_ranks(kappa, 32, powers, &mut rng);
+            let (base, random, both) = zk_kernel_ranks(kappa, 32, powers, None, &mut rng);
             eprintln!("kappa {kappa} powers {powers}: base {base}, uniform {random}, with data {both}");
             assert_eq!(base, 2 * 32 + 11);
             assert_eq!(random, crate::zk_checks::ZK_KERNEL_RANK);
             assert_eq!(both, random);
+        }
+    }
+}
+
+/// As [`the_zk_opening_hides_at_real_sizes`], with claims shaped as a proof's: each `eq` on a block's lanes, the key
+/// lane's words under random weights (the claims' values pulled back onto the keys), at three layouts the lane map
+/// gives (the independent review's).
+#[test]
+fn the_zk_opening_hides_proof_shaped_claims_at_real_sizes() {
+    let mut rng = StdRng::seed_from_u64(0xFACE);
+    let layouts = [
+        (
+            10usize,
+            5usize,
+            vec![vec![16usize, 17, 18, 19], vec![8], vec![40, 41], vec![62]],
+        ),
+        (10, 48, vec![vec![4], vec![20, 21], vec![9]]),
+        (12, 62, vec![vec![4, 5, 6, 7], vec![16], vec![17], vec![30], vec![60]]),
+    ];
+    for (kappa, key_lane, blocks) in layouts {
+        let claims = ClaimBlocks {
+            blocks,
+            keys: vec![key_lane],
+        };
+        for powers in [true, false] {
+            let (base, random, both) = zk_kernel_ranks(kappa, 32, powers, Some(&claims), &mut rng);
+            assert_eq!(base, 2 * 32 + 11, "kappa {kappa}, keys at {key_lane}");
+            assert_eq!(
+                random,
+                crate::zk_checks::ZK_KERNEL_RANK,
+                "kappa {kappa}, keys at {key_lane}"
+            );
+            assert_eq!(both, random, "kappa {kappa}, keys at {key_lane}");
+        }
+    }
+}
+
+/// The whole level-0 view leaks nothing at layouts the lane map gives (data lanes moved around the uniform ones, the
+/// key block in a run of its own, up to the upper half and to the last free lanes), with claims of random weight and
+/// claims shaped as a proof's ([`ClaimBlocks`]), three and nine of them (the independent review's).
+#[test]
+fn the_zk_opening_reveals_nothing_at_lane_mapped_layouts() {
+    let mut rng = StdRng::seed_from_u64(0xBEEF);
+    let uniform_lanes = verifier::zk::UNIFORM_LANES;
+    let free: Vec<usize> = (0..LANES).filter(|l| !uniform_lanes.contains(l)).collect();
+    // (data lanes, key lanes)
+    let layouts: Vec<(Vec<usize>, Vec<usize>)> = vec![
+        ((16..48).chain(8..16).chain([4, 6, 7]).collect(), vec![5]),
+        ((16..48).collect(), vec![4, 5, 6, 7]),
+        ((8..48).collect(), vec![48, 49]),
+        (vec![62], vec![61]),
+        (vec![4], vec![5]),
+        (free[..54].to_vec(), free[54..].to_vec()),
+        ((16..32).collect(), (32..40).collect()),
+        (vec![48, 49, 50, 52, 53, 54], vec![56, 57]),
+    ];
+    for kappa in [4usize, 5] {
+        for (data, keys) in &layouts {
+            let mut roles = [Role::Zero; LANES];
+            for &lane in &uniform_lanes {
+                roles[lane] = Role::Random;
+            }
+            for &lane in data.iter().chain(keys) {
+                roles[lane] = Role::Data;
+            }
+            for shaped in [false, true] {
+                for n in [3usize, 9] {
+                    let blocks: Vec<Vec<usize>> = (0..n)
+                        .map(|i| {
+                            let k = (i * 5) % data.len();
+                            data[k..(k + 1 + i % 3).min(data.len())].to_vec()
+                        })
+                        .collect();
+                    let mut model = clear_model(kappa, roles, uniform(), None);
+                    model.data_claims = n;
+                    model.claim_blocks = shaped.then(|| ClaimBlocks {
+                        blocks,
+                        keys: keys.clone(),
+                    });
+                    assert_eq!(
+                        model.leak(&mut rng),
+                        0,
+                        "kappa {kappa}, {} data lanes, keys {keys:?}, shaped {shaped}, {n} claims",
+                        data.len()
+                    );
+                }
+            }
         }
     }
 }
