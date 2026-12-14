@@ -119,6 +119,11 @@ pub struct Transcript<'a> {
     /// A zk-mode walk's hidden section (`doc/zk-mode.md`): the scalars read now are hidden, and how many have been.
     hiding: bool,
     hidden: usize,
+    /// Where each hidden scalar sits among the scalars read, and the proof's bytes the front cursor has read, for the
+    /// guest-shaped model's witness and tamper tests.
+    hidden_at: Vec<usize>,
+    front: usize,
+    offsets: Vec<usize>,
     /// A walk over a proof of zeros, which counts a zk-mode record's shape: it reads past the proof's end, and checks
     /// nothing a value decides.
     dry: bool,
@@ -133,6 +138,9 @@ impl<'a> Transcript<'a> {
             checked,
             hiding: false,
             hidden: 0,
+            hidden_at: Vec::new(),
+            front: 0,
+            offsets: Vec::new(),
             dry: false,
         }
     }
@@ -160,6 +168,7 @@ impl<'a> Transcript<'a> {
     pub fn next_value<V: Value>(&mut self) -> Result<V, VerifierError> {
         let sent = self.next_scalar()?;
         let key = self.hiding.then(|| {
+            self.hidden_at.push(self.read.scalars.len() - 1);
             self.hidden += 1;
             self.hidden - 1
         });
@@ -168,6 +177,26 @@ impl<'a> Transcript<'a> {
 
     pub fn next_values<V: Value>(&mut self, count: usize) -> Result<Vec<V>, VerifierError> {
         (0..count).map(|_| self.next_value()).collect()
+    }
+
+    /// Where each hidden scalar read so far sits among the scalars read.
+    pub fn hidden_at(&self) -> &[usize] {
+        &self.hidden_at
+    }
+
+    /// The proof's bytes not read yet, by either cursor.
+    pub fn remaining(&self) -> usize {
+        self.proof.len()
+    }
+
+    /// The proof's bytes the front cursor has read.
+    pub fn front(&self) -> usize {
+        self.front
+    }
+
+    /// Where each scalar read sits in the proof, its first byte (a digest's halves at its first and 17th).
+    pub fn scalar_offsets(&self) -> &[usize] {
+        &self.offsets
     }
 
     /// Whether the checks on the proof's values run: a checked walk's, but not a dry one's. The record's rows are made
@@ -206,6 +235,7 @@ impl<'a> Transcript<'a> {
         }
         let (bytes, rest) = self.proof.split_first_chunk().ok_or(VerifierError::ProofExhausted)?;
         self.proof = rest;
+        self.front += N;
         Ok(*bytes)
     }
 
@@ -225,6 +255,7 @@ impl<'a> Transcript<'a> {
     }
 
     fn next(&mut self) -> Result<E, VerifierError> {
+        self.offsets.push(self.front);
         let value = E::new(self.word()?.0, self.word()?.0, self.word()?.0);
         self.read.scalars.push(value);
         Ok(value)
@@ -232,6 +263,7 @@ impl<'a> Transcript<'a> {
 
     /// A digest, its four words, observed and recorded as its two halves.
     pub fn next_digest(&mut self) -> Result<Digest, VerifierError> {
+        self.offsets.extend([self.front, self.front + 16]);
         let digest = Digest(self.bytes()?);
         let (low, high) = digest.halves();
         for half in [low, high] {

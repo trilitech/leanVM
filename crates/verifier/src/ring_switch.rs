@@ -70,6 +70,7 @@ fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> E {
 /// MLE-friendly weight `W(u) = Phi(eq(point, u))`. Returns the target and W as a closure.
 pub fn ring_switch<V: Value>(point: Vec<E>, s: &[V], transcript: &mut Transcript) -> (V, impl Fn(&[E]) -> E + use<V>) {
     let challenges = transcript.samples(2 * RING_MAP_WIDTH);
+    crate::zk::guest::note_ring_map(&challenges);
     let (f, g) = challenges.split_at(RING_MAP_WIDTH);
     let coefficients = ring_coefficients(f, g);
     let target = ring_target(s, &coefficients);

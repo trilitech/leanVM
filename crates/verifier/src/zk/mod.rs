@@ -6,6 +6,7 @@
 //! one-time pads whose keys the same stack commits, an outer proof ([`outer`]) that the verifier's checks on the
 //! padded values hold, and the stack's one opening in the clear.
 
+pub mod guest;
 pub mod outer;
 pub mod record;
 pub mod spartan;
