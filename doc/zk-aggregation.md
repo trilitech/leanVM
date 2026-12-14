@@ -1,6 +1,6 @@
 # Aggregating zk-mode proofs of a foreign program
 
-Status: the series on the F192 `zk-mode` (upstream #1160: `E = K[y]/(y^3 + y + 1)`, plain WHIR, the WHIR query grind alone; `doc/zk-mode.md`). Branch `zk-agg-f192` of the fork, ported from `zk-agg` on the F128 `zk-mode` (tag `zk-mode-f128-final`). Complete for the test program; TzEL's 11 entries (`TZEL_CHILDREN`) are still F128's announcements and must be measured again on F192 proofs before a TzEL leaf admits them.
+Status: the series on the F192 `zk-mode` (upstream #1160: `E = K[y]/(y^3 + y + 1)`, plain WHIR, the WHIR query grind alone; `doc/zk-mode.md`). Branch `zk-agg-f192` of the fork, ported from `zk-agg` on the F128 `zk-mode` (tag `zk-mode-f128-final`). Complete for the test program and for TzEL's 11 programs: their entries (`TZEL_CHILDREN`) are their F192 zk proofs' announcements, and the zk leaf's acceptance, rows, entry and tamper tests pass on each (section 6, `tzels_shapes_pass_the_zk_leafs_tests`).
 
 TzEL's users prove each transaction in zk mode, with a zkDSL program of their own (a *foreign* program: not the aggregation guest). An aggregator proves, in plain mode, a tree of nodes whose leaves verify those zk-mode proofs inside the guest, and TzEL's kernel verifies only the root. Every hint the aggregator gives a guest is a deterministic function of the children's proofs, which are public, so the plain root is as private as the zk children are. The kernel never verifies a zk proof itself.
 
@@ -94,7 +94,7 @@ Every constant the guest reads is a placeholder the host fills from one Rust sou
 | `ZK_RING_Y`, `ZK_RING_YPOW` | `zk_child::tables`: the `K_BITS` points `x^(2^-k)` and their powers | generated |
 | `ZK_SPARTAN_L`, `ZK_FOLD_LO` | `zk_child::tables` | `FOLD_LO <= ZK_SPARTAN_L` at compile time; every admitted shape's `log_rows` asserted to be `ZK_SPARTAN_L` |
 | `ZKE_*` (the entries), `ZK_KEYS_AT`, `ZK_STREAM_CAP`, `ZK_PHI_BITS`, `ZK_PHI_CHUNK` | `zk_child::entries::add_zk_child_placeholders`, from `ZkShapes::children` and the native `verifier::zk::zk_stack` | `the_baked_lane_maps_are_the_native_zk_stacks`; `the_baked_entry_is_the_native_verifiers_stack` (the stack the native verifier lays out for a real proof, and the program's own bytecode's offsets: an entry depends on the announcement and the bytecode's size alone); no grind in the hidden section (`the_hidden_section_has_no_grind`); the key table's groups asserted to fit its two eq tables, and the key block aligned to its size (`keys_offset` a multiple of the next power of two past `3 entries`); every entry's front scalars, counted by a dry walk of the native verifier over its shape (`ZkChild::front_scalars`, `verifier::zk::outer::dry_front_scalars`), asserted under `ZK_STREAM_CAP` (and equal to a real proof's in `the_baked_entry_is_the_native_verifiers_stack`); at least one auxiliary value; the batch's claim count asserted under `MAX_STACKED_CLAIMS` |
-| `TZEL_CHILDREN` | TzEL's 11 programs at 1/16, as their F128 zk proofs announced them: stale, to be measured again on F192 proofs (deferred to the TzEL F192 work) | TzEL's `circuit/tests/zk_children.rs` proves each program and compares its announcement with its entry; `circuit/tests/zk_leaf_programs.rs` runs and proves a zk leaf over a proof of each |
+| `TZEL_CHILDREN` | TzEL's 11 programs at 1/16, as their F192 zk proofs announce them (TzEL's `zk_agg_cost`, `KIND=shapes`, branch `zk-agg-f192`) | TzEL's `circuit/tests/zk_children.rs` proves each program and compares its announcement with its entry; `circuit/tests/zk_leaf_programs.rs` runs and proves a zk leaf over a proof of each; `tzels_shapes_pass_the_zk_leafs_tests` runs the guest's tests on each |
 | the upstream functions `zk_child.py` mirrors | upstream's guest | `the_mirrored_upstream_functions_are_unchanged` pins a hash of each upstream function a `*_zk` function mirrors over pairs: the weekly rebase fails when one changes, and the mirror is re-checked before the pin is updated; the F192 re-pin's changes are listed beside `MIRRORED` |
 | the native zk-mode verifier `zk_child.py` follows | `verifier::zk::outer::{verify_with, verify_keys, opening_keys, entry_weight, KeySection::read_counts}`, `zk::spartan::verify`, `zk::SALT_WORDS`, `verifier::{verify_zk_opening, walk_core}`, `whir::{verify_whir, zk_padding_factor, ZK_PADDING_EXTRA, derive_zk_config}` | `the_native_zk_reference_is_unchanged` pins a hash of each item's source (`NATIVE_REFERENCE`; `walk_core` and `verify_whir` whole, as their zk branches run through them) and names the one that changed: the guest is re-checked against it before the pin is updated |
 
@@ -114,32 +114,30 @@ leanVM (`cargo test --release -p aggregation`, and `lean_vm_core`'s verifier tes
 | `zk_child::tests::the_zk_leafs_rows_are_the_records` | `zk_child::check::rows_agree` on the small program at 1/16, in both test shapes: the zk leaf's rows, read from its memory after it accepts, against the guest-shaped model's and the record's (`verify_execution_zk`'s recorder, each side evaluated at the opening's point), row for row, all six cells; the ring switch's rows in the form the guest stores them (section 4.3) |
 | `zk_child::tests::the_zk_leaf_refuses_tampered_hints{,_at_an_odd_bus_depth}` | in each test shape, a wrong `v*`, another entry, and every hint stream the child reads, tampered: every 7th proof scalar (each of its three limbs), seed, Merkle row, sibling and salt, and every cell of the short streams (entry meta, table logs, block order, ring roots, count groupings, chunk counts, the opening's distinct counts, slots and repeats). A count, `g^n`, is also tampered off by one either way (times `g`, times `g^-1`): one added to it leaves the exponent's range, which a range check refuses before any consistency check runs. Every tamper is refused but those of the Merkle caps' and flags' cells no check reads, computed from the honest flags (`free_cap_cell`: node 0's cells, the root's flag, a digest under an unhashed parent, the flag of an unreached cap leaf under a hashed one), and the accepted set must be exactly that set; the pull side's block-group order, which upstream's guest does not read either, is left out |
 | `zk_child::tests::the_test_shapes_cover_both_bus_parities` | the two test shapes, the small program at 1024 and 512 steps, have zk stacks of `2^20` and `2^19` words and bus GKR depths 18 and 17, so the guest's tests take both of `verify_bus_gkr_zk`'s branches (a root-most layer of four children, and of two) |
+| `zk_child::tests::tzels_shapes_pass_the_zk_leafs_tests` (ignored: needs TzEL's proofs, `TZEL_ZK_FIXTURES`, from TzEL's `zk_agg_cost` with `KIND=fixtures`; 8 minutes on the shared box) | on each of TzEL's 11 programs, two zk proofs at 1/16 in the leaf of `ZkShapes::TZEL`: both announce the program's entry, every entry is a program's; a leaf of 1 and of 2 accepts with no unconstrained read; `check::entry_is_native`; `check::rows_agree`; the tamper test (`tampered_hints_refused`: a wrong `v*`, each other entry of the program's size, every hint stream, every count off by one either way, the free set exact). Last run: 10,153 to 11,245 tampers a program, every one refused but the 12 to 35 free cap cells, which are accepted, as computed |
 | `zk_child::tests::the_zk_leaf_refuses_a_plain_proof_and_another_rate` | a plain proof's stream, and a zk proof at 1/8 (refused by the host, and by the guest under an entry that admits it on the host) |
 | `zk_child::tests::{zk_shapes_fit_the_guest, zk_tables_extend_upstreams_map, the_baked_lane_maps_are_the_native_zk_stacks, the_baked_entry_is_the_native_verifiers_stack, the_hidden_section_has_no_grind, the_mirrored_upstream_functions_are_unchanged, the_native_zk_reference_is_unchanged}` | the constants (section 5) |
 | `zk::guest::tests::a_walk_after_a_panicking_one` (`verifier`) | a guest-shaped walk that panics clears its thread's model (a drop guard), and the next walk runs |
 | `verifiers::zk::a_zk_proof_verifies_with_its_bytecode_claim_deferred` (`lean_vm_core`) | deferral: the right `v*` accepted, three wrong ones refused |
 | `verifiers::zk::the_guest_shaped_model_agrees_with_the_record` (`lean_vm_core`) | `zk::guest::check::agreement` at rates 1/4 and 1/8, every 37th case: a wrong `v*`, every hint kind tampered or missing, hidden scalars, auxiliary values, Spartan and opening scalars (every limb), the opening's Merkle bytes |
 
-TzEL (`tzel-leanvm-main`, branch `zk-agg`, against the F128 series; not yet run against this one):
+TzEL (branch `zk-agg-f192`, against this series; branch `zk-agg` is the F128 one):
 
 | test or example | what |
 | --- | --- |
 | `circuit/tests/zk_guest_model.rs` | `check::agreement` on a 2-input transfer at 1/8 and an unshield at 1/16, every case (`ZK_MODEL_STRIDE`, default 1) |
 | `circuit/tests/zk_children.rs` | each of the 11 programs' zk proof announces its `TZEL_CHILDREN` entry |
 | `circuit/tests/zk_leaf_programs.rs` | `check::entry_is_native` and `check::rows_agree` on a 2-input transfer; ignored by default, the same on each of the 11 programs and a zk leaf proved over each, verified as a root and refused on another public input |
-| `circuit/examples/zk_agg_cost.rs` | `KIND=shapes` prints each program's entry; `KIND=node` runs zk leaves over two witnesses of each program and prints cycles per child |
+| `circuit/examples/zk_agg_cost.rs` | `KIND=shapes` prints each program's entry; `KIND=node` runs zk leaves over two witnesses of each program and prints cycles per child; `KIND=fixtures DIR=...` writes the guest and two zk proofs of each program for `tzels_shapes_pass_the_zk_leafs_tests` |
 | `circuit/examples/aggregate_tree.rs` | a three-level tree of TzEL transfers, zk (`ZK=1`, default) or plain, verified as a two- and a three-level root and refused on another order and a changed claim; prints cycles, times and sizes |
 
-### Before TzEL's entries are admitted
+### TzEL's entries
 
-TODO (TzEL F192): the guest's tests run on two shapes of the small program (1024 and 512 steps at 1/16: stacks of `2^20` and `2^19`, bus depths of both parities). TzEL's 11 shapes are not on F192 yet, and `TZEL_CHILDREN` holds their stale F128 announcements (so a TzEL child is refused as no entry's). Before a TzEL entry is admitted:
-
-- measure each program's announcement on an F192 zk proof and replace `TZEL_CHILDREN` (TzEL's `zk_children`);
-- on each of the 11 shapes, run the acceptance test with no unconstrained read, `check::rows_agree`, `check::entry_is_native`, and the tamper test (`refuses_tampered_hints`: every count off by one, the free set exact), as `zk_child::tests` runs them on the small program.
+The guest's tests run by default on two shapes of the small program (1024 and 512 steps at 1/16: stacks of `2^20` and `2^19`, bus depths of both parities). TzEL's 11 shapes were measured on F192 zk proofs (`TZEL_CHILDREN`: the table rows are F128's, as the programs compile to the same bytecode; the record grew by 7 hidden scalars and 14 auxiliary values and rows) and pass the same tests in `tzels_shapes_pass_the_zk_leafs_tests`, which is ignored by default because it needs TzEL's proofs and takes minutes. Rerun it when the guest, the zk mode or TzEL's programs change.
 
 ## 7. Measured costs
 
-Cycles are deterministic. The F192 series has not been timed on arthurs-mac-mini.local yet; the times below are from a shared 16-core Linux box under load (load average 11 to 18), so they are only indicative, and the F128 series was timed there alongside for comparison. TzEL's programs are not measured yet (section 5, `TZEL_CHILDREN`).
+Cycles are deterministic. The F192 series has not been timed on arthurs-mac-mini.local yet; the times below are from a shared 16-core Linux box under load (load average 11 to 18), so they are only indicative, and the F128 series was timed there alongside for comparison.
 
 **In-guest cycles per zk child**, the small program of `zk_child::tests` at 1/16, a zk leaf of 2 children less a leaf of 1 (`the_zk_leaf_verifies_zk_children`):
 
@@ -149,6 +147,24 @@ Cycles are deterministic. The F192 series has not been timed on arthurs-mac-mini
 | F192 (`zk-agg-f192`) | 204,406 | 215,217 | 419,623 | 537 |
 
 A zk child costs about 10% more at F192. The F192 guest's scalar operations cost more (an `E` element is three words, its products wider), and the key table is larger: an entry is three words, so it builds 384 words per 128 entries where F128's built 128 per 64; `zk_key_table` computes whole groups of 128 entries, folding an entry's three words into one table where they share a block (about 16.5k cycles a child, 88k when it computed every word first). The rest of the increase is spread over the Keccak layers, the level-0 rows and the opening's queries.
+
+**TzEL's programs**, cycles per zk child at 1/16 (TzEL's `zk_agg_cost`, `KIND=node`: a zk leaf of 2 children less a leaf of 1, two witnesses each), F128 on `zk-agg-f128-final`, F192 on this series:
+
+| program | F128 | F192 | change | F192 leaf of 1 | rows (F192) |
+| --- | --- | --- | --- | --- | --- |
+| shield | 177,826 | 197,044 | +10.8% | 208,030 | 531 |
+| transfer 1 | 177,815 | 197,006 | +10.8% | 207,959 | 531 |
+| transfer 2 | 180,822 | 200,438 | +10.8% | 211,440 | 531 |
+| transfer 3 | 181,548 | 205,029 | +12.9% | 216,004 | 537 |
+| transfer 4 | 183,739 | 203,710 | +10.9% | 214,768 | 537 |
+| transfer 5 | 183,661 | 203,674 | +10.9% | 214,697 | 537 |
+| unshield 1 | 177,709 | 196,958 | +10.8% | 208,011 | 531 |
+| unshield 2 | 180,795 | 200,423 | +10.9% | 211,403 | 531 |
+| unshield 3 | 181,601 | 205,064 | +12.9% | 216,007 | 537 |
+| unshield 4 | 183,680 | 203,719 | +10.9% | 214,729 | 537 |
+| unshield 5 | 183,654 | 203,674 | +10.9% | 214,704 | 537 |
+
+A child's cycles depend a little on its proof, not only on its shape (the opening's queried positions, and so its Merkle witness, are the transcript's): the same 3-input unshield shape cost 216,007 and 216,113 cycles in a leaf of 1 on two proofs. The 3-input programs' extra 1.3k cycles over the 4- and 5-input ones at F192, with the same stack size and counts, is not explained yet (at F128 they cost 2k less). On the F192 series a TzEL child costs 11% more than at F128, as the small program does.
 
 **Guests.** Leaves and nodes are padded to `2^19` instructions as before: the zk leaf's code is 346,322 instructions (F128 341,371), the node's 255,351 (252,323).
 
