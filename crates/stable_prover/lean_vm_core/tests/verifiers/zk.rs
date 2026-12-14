@@ -364,3 +364,77 @@ fn zk_proofs_look_uniform_past_their_shape() {
         }
     }
 }
+
+/// Proves `count` zk proofs, round robin over programs of several sizes (so several zk layouts) and every rate, each
+/// from its own seed, on `threads` threads, and returns the hiding checks' rejections and the proofs made (`doc/zk-mode.md`,
+/// 3.7b, "Failure probabilities and completeness"). Every eighth proof is verified.
+fn count_rejections(count: usize, threads: usize) -> (usize, usize) {
+    let sizes = [64usize, 512, 2048, 8192];
+    let programs: Vec<Program> = sizes
+        .iter()
+        .map(|steps| {
+            let replacements = BTreeMap::from([("LOOP_STEPS_PLACEHOLDER".to_string(), steps.to_string())]);
+            Program::from(compile(
+                &parse_with_replacements(SOURCE, &replacements).expect("parse zkDSL program"),
+            ))
+        })
+        .collect();
+    let (secret, _) = two_witnesses();
+    let (witness, public_input) = witness(secret);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let (mut rejected, mut proved) = (0, 0);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            return (rejected, proved);
+                        }
+                        let program = &programs[i % sizes.len()];
+                        let rate = 1 + (i / sizes.len()) % 4;
+                        let mut seed = [0u8; 32];
+                        seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                        let before = pcs::zk_checks::rejections();
+                        let (proof, _) =
+                            prove_zk(program, &witness, public_input, rate, &mut ZkStream::new(seed)).unwrap();
+                        rejected += pcs::zk_checks::rejections() - before;
+                        proved += 1;
+                        if i.is_multiple_of(8) {
+                            verify_zk(program, &public_input, &proof).expect("an honest zk proof verifies");
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    })
+}
+
+/// The hiding checks pass at random challenges on proofs of four program sizes at rates 1 and 2.
+#[test]
+fn the_hiding_checks_pass_on_varied_proofs() {
+    let (rejected, proved) = count_rejections(8, 2);
+    assert_eq!((rejected, proved), (0, 8));
+}
+
+/// `Pr[not G]` measured: the hiding checks' rejections over `ZK_COUNTER_PROOFS` (default 2000) zk proofs of varied
+/// programs and rates.
+/// `cargo test --release -p stable_lean_vm_core --test verifiers count_zk_rejections -- --ignored --nocapture`
+#[test]
+#[ignore = "long measurement"]
+fn count_zk_rejections() {
+    let count = std::env::var("ZK_COUNTER_PROOFS").map_or(2000, |v| v.parse().unwrap());
+    let threads = std::env::var("ZK_COUNTER_THREADS").map_or(4, |v| v.parse().unwrap());
+    let start = std::time::Instant::now();
+    let (rejected, proved) = count_rejections(count, threads);
+    println!(
+        "{rejected} rejections in {proved} zk proofs ({:.0} s)",
+        start.elapsed().as_secs_f64()
+    );
+    assert_eq!(rejected, 0);
+}

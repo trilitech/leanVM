@@ -375,3 +375,189 @@ fn the_controls_leak() {
     };
     assert_eq!(enough.run(&mut rng).leak, 0, "npad = q");
 }
+
+/// One shape of the zk layout with claims shaped as a proof's, and the predicate's verdict on it at random
+/// challenges: blocks of `2^log` plain words (`block_logs`, largest first from 0), `key_words` key words, a point
+/// claim per block, `rings` ring-switched claims (`Phi(eq)`) on the first block, each claim with a key part on an
+/// entry of its own, and the row and mask claims on the keys.
+struct Shape {
+    block_logs: Vec<usize>,
+    plain_log: usize,
+    key_words: usize,
+    rings: usize,
+    rate: usize,
+}
+
+impl Shape {
+    /// The verdict, the stack's log size, the public claims' count and the predicate's time (the shown map and K'3).
+    fn check(&self, rng: &mut StdRng) -> (KernelCheck, usize, usize, f64) {
+        let mut logs = self.block_logs.clone();
+        logs.sort_unstable_by(|a, b| b.cmp(a));
+        let stack = verifier::zk::zk_stack(&logs, self.plain_log, self.key_words, self.rate).expect("a zk stack fits");
+        let n = 1usize << stack.stack_log;
+        let offsets: Vec<usize> = logs
+            .iter()
+            .scan(0usize, |at, &log| {
+                *at += 1 << log;
+                Some(*at - (1 << log))
+            })
+            .collect();
+        let data_words: usize = logs.iter().map(|&log| 1usize << log).sum();
+        let at = |offset: usize| stack.physical(offset as u64) as usize;
+        let entries = self.key_words / 3;
+        let mut claims: Vec<Vec<F192>> = Vec::new();
+        let mut next_entry = 0;
+        let mut own_entry = || {
+            next_entry = (next_entry + 1) % entries.max(1);
+            [3 * next_entry, 3 * next_entry + 1, 3 * next_entry + 2]
+        };
+        let mut rng2 = StdRng::seed_from_u64(rng.random());
+        let mut f = || -> F192 { rng2.random() };
+        for (&offset, &log) in offsets.iter().zip(&logs) {
+            let mut w = vec![F192::ZERO; n];
+            let eq = eq_table_serial(&(0..log).map(|_| f()).collect::<Vec<_>>());
+            w[at(offset)..][..eq.len()].copy_from_slice(&eq);
+            for k in own_entry() {
+                w[stack.keys_offset + k] = f();
+            }
+            claims.push(w);
+        }
+        for _ in 0..self.rings {
+            let log = logs[0];
+            let ring = crate::ring_switch::RingWeight {
+                phi: std::array::from_fn(|_| f()),
+                point: (0..log).map(|_| f()).collect(),
+            };
+            let mut w = vec![F192::ZERO; n];
+            for (d, &x) in w[at(0)..].iter_mut().zip(&eq_table_serial(&ring.point)) {
+                *d = ring.apply(x);
+            }
+            for k in own_entry() {
+                w[stack.keys_offset + k] = f();
+            }
+            claims.push(w);
+        }
+        // The row claim on every key word, the mask claim on a few entries.
+        let mut row = vec![F192::ZERO; n];
+        row[stack.keys_offset..][..self.key_words]
+            .iter_mut()
+            .for_each(|w| *w = f());
+        claims.push(row);
+        let mut mask = vec![F192::ZERO; n];
+        mask[stack.keys_offset..][..self.key_words.min(30)]
+            .iter_mut()
+            .for_each(|w| *w = f());
+        claims.push(mask);
+        let kappa = stack.lane_vars();
+        let z0: Vec<F192> = (0..stack.stack_log).map(|_| f()).collect();
+        let group: Vec<Vec<F192>> = UNIFORM_LANES
+            .iter()
+            .map(|_| {
+                let c = f();
+                eq_table_serial(&(0..kappa).map(|_| f()).collect::<Vec<_>>())
+                    .into_iter()
+                    .map(|x| c * x)
+                    .collect()
+            })
+            .collect();
+        let mut weight = eq_table_serial(&z0);
+        let l_ood = f();
+        weight.iter_mut().for_each(|w| *w = l_ood * *w);
+        for (k, &u) in UNIFORM_LANES.iter().enumerate() {
+            for (w, &g) in weight[u << kappa..].iter_mut().zip(&group[k]) {
+                *w += g;
+            }
+        }
+        for c in &claims {
+            let l = f();
+            for (w, &x) in weight.iter_mut().zip(c) {
+                *w += l * x;
+            }
+        }
+        let fc: Vec<F192> = (0..INITIAL_FOLDING_FACTOR).map(|_| f()).collect();
+        let start = std::time::Instant::now();
+        let shown = ShownMap::new(&weight, group, &z0, &fc);
+        let mut elapsed = start.elapsed().as_secs_f64();
+        let sparse: Vec<SparseClaim> = claims
+            .into_iter()
+            .map(|c| SparseClaim { segments: vec![(0, c)] })
+            .collect();
+        let secret = zk_checks::secret_words(&stack, data_words, self.key_words);
+        let start = std::time::Instant::now();
+        let verdict = zk_checks::kernel_hides(&Level0View {
+            shown: &shown,
+            claims: &sparse,
+            secret: &secret,
+            fc: &fc,
+        });
+        elapsed += start.elapsed().as_secs_f64();
+        (verdict, stack.stack_log, sparse.len(), elapsed)
+    }
+}
+
+/// `d` data lanes at `kappa`: whole lanes in power-of-two blocks, and the last lane cut into sub-lane blocks.
+fn lanes_of(d: usize, kappa: usize) -> Vec<usize> {
+    let mut logs: Vec<usize> = (0..usize::BITS as usize)
+        .filter(|b| ((d - 1) >> b) & 1 == 1)
+        .map(|b| kappa + b)
+        .collect();
+    logs.extend([kappa - 1, kappa - 2, kappa - 3, kappa - 3]);
+    logs
+}
+
+/// Completeness of K'3 over the shape space the lane map produces (review F5): whether the predicate can pass depends
+/// on the shape, so every data-lane count from 1 to 56, at each key-block size, at `kappa >= 10`, with claims shaped
+/// as a proof's (a point claim per block, sub-lane blocks, the ring switch's `Phi(eq)`, key parts, the row and mask
+/// claims), must pass at random challenges. A failure names its shape.
+#[test]
+fn the_kernel_check_passes_at_every_layout_shape() {
+    let mut rng = StdRng::seed_from_u64(0x5AA9E);
+    let kappa = 10;
+    let mut failures = Vec::new();
+    for d in 1..=56 {
+        for key_words in [300usize, 3 << 10, 2 << kappa, 3 << kappa] {
+            let shape = Shape {
+                block_logs: lanes_of(d, kappa),
+                plain_log: kappa + INITIAL_FOLDING_FACTOR,
+                key_words: key_words / 3 * 3,
+                rings: 1,
+                rate: 2,
+            };
+            let (verdict, log, claims, _) = shape.check(&mut rng);
+            if !verdict.holds() {
+                failures.push(format!(
+                    "{d} data lanes, {key_words} key words, stack 2^{log}, {claims} claims: {verdict:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "K'3 fails at:\n{}", failures.join("\n"));
+}
+
+/// The predicate's cost at TzEL's sizes, `2^18` to `2^20`, on the fast path (40 data lanes) and on the full one (8),
+/// with 30 and 300 public claims.
+/// `cargo test --release -p stable_pcs kernel_check_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "manual cost measurement"]
+fn kernel_check_cost() {
+    let mut rng = StdRng::seed_from_u64(0xC057);
+    for log_n in [18usize, 19, 20] {
+        let kappa = log_n - INITIAL_FOLDING_FACTOR;
+        for d in [40usize, 8] {
+            for rings in [27usize, 297] {
+                let mut block_logs = lanes_of(d, kappa);
+                // Lift the plain stack to `log_n`.
+                block_logs.sort_unstable();
+                let shape = Shape {
+                    block_logs,
+                    plain_log: log_n,
+                    key_words: 3 << 12,
+                    rings,
+                    rate: 1,
+                };
+                let (verdict, log, claims, seconds) = shape.check(&mut rng);
+                println!("stack 2^{log}, {d} data lanes, {claims} claims: {verdict:?} in {seconds:.3} s");
+            }
+        }
+    }
+}
