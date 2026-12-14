@@ -16,7 +16,7 @@ use verifier::layout::{N_TABLES, tables};
 /// Upstream's `COORD_KIND_PROD`.
 const KIND_PROD: usize = 5;
 /// The outer Spartan's variables the guest admits: the record's rows and the two dummy rows in `(512, 1024]`, as every
-/// TzEL program's (518 to 524 rows) and the test program's are.
+/// TzEL program's (532 to 538 rows) and the test program's are.
 pub(crate) const ZK_SPARTAN_L: usize = 10;
 /// The ring switch's terms, one per bit of `K`.
 const RING_K: usize = verifier::layout::K_BITS;

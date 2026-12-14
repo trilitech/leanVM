@@ -54,12 +54,13 @@ impl ZkChild {
     }
 }
 
-/// TzEL's 11 programs at rate 1/16, as their zk proofs announce them (`circuit/examples/zk_agg_cost.rs`,
-/// `KIND=shapes RATE=4`): one shape a program, whatever the witness.
+/// TzEL's 11 programs at rate 1/16, as their F192 zk proofs announce them (TzEL's `circuit/examples/zk_agg_cost.rs`,
+/// `KIND=shapes`, two witnesses a program): one shape a program, whatever the witness. TzEL's
+/// `circuit/tests/zk_children.rs` checks them against real proofs, and `tests::tzels_shapes_pass_the_zk_leafs_tests`
+/// (ignored, on TzEL's proofs) runs the zk leaf's acceptance, rows, entry and tamper tests on each.
 ///
-/// These are the F128 zk mode's announcements, kept as they were: the F192 zk mode's records differ (no grinds, the
-/// memory's third limb), so they must be measured again on F192 proofs before a TzEL leaf admits them; until then a
-/// TzEL child is refused as no entry's.
+/// The table rows are F128's (the programs compile to the same bytecode); the record's counts grew by 7 hidden
+/// scalars and 14 auxiliary values and rows each.
 pub const TZEL_CHILDREN: [ZkChild; 11] = {
     const fn tx(kbc: usize, log_memory: usize, table_rows: [u64; N_TABLES], counts: [usize; 3]) -> ZkChild {
         ZkChild {
@@ -72,24 +73,24 @@ pub const TZEL_CHILDREN: [ZkChild; 11] = {
     }
     [
         // shield
-        tx(15, 13, [666, 822, 2341, 808, 299, 241], [1834, 480, 517]),
+        tx(15, 13, [666, 822, 2341, 808, 299, 241], [1850, 507, 544]),
         // transfers of 1 to 5 inputs
-        tx(14, 13, [841, 1416, 1909, 1067, 331, 302], [1831, 480, 517]),
-        tx(14, 14, [1533, 2370, 2572, 1696, 653, 586], [1860, 480, 517]),
-        tx(14, 15, [2229, 3326, 3236, 2325, 975, 869], [1898, 486, 523]),
-        tx(14, 15, [2930, 4286, 3901, 2954, 1297, 1152], [1927, 486, 523]),
-        tx(14, 15, [3636, 5244, 4567, 3583, 1619, 1435], [1927, 486, 523]),
+        tx(14, 13, [841, 1416, 1909, 1067, 331, 302], [1847, 507, 544]),
+        tx(14, 14, [1533, 2370, 2572, 1696, 653, 586], [1867, 494, 531]),
+        tx(14, 15, [2229, 3326, 3236, 2325, 975, 869], [1914, 513, 550]),
+        tx(14, 15, [2930, 4286, 3901, 2954, 1297, 1152], [1943, 513, 550]),
+        tx(14, 15, [3636, 5244, 4567, 3583, 1619, 1435], [1943, 513, 550]),
         // unshields of 1 to 5 inputs
-        tx(14, 13, [842, 1467, 1899, 1061, 329, 298], [1831, 480, 517]),
-        tx(14, 14, [1535, 2421, 2562, 1690, 651, 582], [1860, 480, 517]),
-        tx(14, 15, [2231, 3380, 3226, 2319, 973, 865], [1898, 486, 523]),
-        tx(14, 15, [2932, 4336, 3891, 2948, 1295, 1148], [1927, 486, 523]),
-        tx(14, 15, [3637, 5295, 4557, 3577, 1617, 1431], [1927, 486, 523]),
+        tx(14, 13, [842, 1467, 1899, 1061, 329, 298], [1847, 507, 544]),
+        tx(14, 14, [1535, 2421, 2562, 1690, 651, 582], [1867, 494, 531]),
+        tx(14, 15, [2231, 3380, 3226, 2319, 973, 865], [1914, 513, 550]),
+        tx(14, 15, [2932, 4336, 3891, 2948, 1295, 1148], [1943, 513, 550]),
+        tx(14, 15, [3637, 5295, 4557, 3577, 1617, 1431], [1943, 513, 550]),
     ]
 };
 
 /// The proof stream's capacity in a zk child (`ZK_STREAM_CAP`), its linear parts' run right past it. TzEL's zk
-/// proofs read at most 2664 front scalars at rate 1/16; [`zk_child_hints`] refuses a proof that reads more.
+/// proofs read at most 2610 front scalars at rate 1/16 (F192); [`zk_child_hints`] refuses a proof that reads more.
 pub(crate) const ZK_STREAM_CAP: usize = 4096;
 
 /// The key table's two eq tables have `2^PHI_BITS` entries each (`ZK_PHI_BITS`): a key word's index in the key block

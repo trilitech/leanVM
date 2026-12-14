@@ -34,8 +34,7 @@ pub(crate) fn zk_child(seed: u64, steps: usize) -> (Program, [u8; 32], [F192; 2]
 /// words and a bus GKR of even depth (18: `verify_bus_gkr_zk`'s root-most layer of four children), 512 steps a stack
 /// of `2^19` and an odd depth (17: its root-most layer of two). `the_test_shapes_cover_both_bus_parities` checks it.
 ///
-/// TODO(TzEL F192): these run on the small program only. Before a TzEL entry is admitted, run the acceptance,
-/// `rows_agree`, no-unconstrained-read and tamper tests on each of TzEL's shapes (`doc/zk-aggregation.md`).
+/// TzEL's 11 shapes run the same tests in `tzels_shapes_pass_the_zk_leafs_tests`, ignored: it needs TzEL's proofs.
 const STEPS: [usize; 2] = [1024, 512];
 
 /// The bus GKR's depth of a child of `child`'s shape: `log_2` of its push blocks' rows, rounded up, as the guest
@@ -304,19 +303,11 @@ fn free_cap_cell(name: &str, flags: &[F192], at: usize) -> bool {
 /// ([`is_count`]). Every `STRIDE`-th cell of a long stream. The Merkle caps and their flags hold cells no check reads
 /// (`free_cap_cell`): the leaf must accept a tamper there, and refuse it everywhere else.
 fn refuses_tampered_hints(steps: usize) {
-    const STRIDE: usize = 7;
     TieredProver::init();
     let (program, b1, pi1, p1) = zk_child(1, steps);
     let ok = shapes(vec![ZkChild::announced(&program, &pi1, &p1).unwrap()]);
     let children = [(pi1, p1.clone())];
 
-    // v*: the bus's bytecode row fails.
-    assert!(
-        run(&program, &children, &ok, &ok, |h| h.stream_mut("zk_child_meta")[0]
-            [2] += F192::ONE)
-        .is_err(),
-        "a wrong v*"
-    );
     // Another entry: its key is not the announcement.
     let two_shapes = shapes(vec![
         ok.children[0],
@@ -332,17 +323,45 @@ fn refuses_tampered_hints(steps: usize) {
         })
         .is_err()
     );
+    tampered_hints_refused(&format!("{steps} steps"), &program, &b1, pi1, &p1, &ok);
+}
+
+/// [`refuses_tampered_hints`] on a zk proof `proof` of `program` on `pi` (`bytes`), in the leaf of `ok`, which admits
+/// it: a wrong `v*`, each other entry of the program's size, and every tampered hint.
+fn tampered_hints_refused(label: &str, program: &Program, b1: &[u8; 32], pi1: [F192; 2], p1: &[u8], ok: &ZkShapes) {
+    const STRIDE: usize = 7;
+    let (program, b1, p1) = (program, *b1, p1.to_vec());
+    let children = [(pi1, p1.clone())];
+
+    // v*: the bus's bytecode row fails.
+    assert!(
+        run(program, &children, ok, ok, |h| h.stream_mut("zk_child_meta")[0][2] +=
+            F192::ONE)
+        .is_err(),
+        "{label}: a wrong v*"
+    );
+    // Each other entry of the guest: its key is not the announcement.
+    let own = ZkChild::announced(program, &pi1, &p1).unwrap();
+    let baked = entries(kbc_of(program), ok);
+    for (other, _) in baked.iter().enumerate().filter(|(_, entry)| **entry != own) {
+        assert!(
+            run(program, &children, ok, ok, |h| h.stream_mut("zk_child_meta")[0][0] =
+                count(other))
+            .is_err(),
+            "{label}: entry {other}, not its own"
+        );
+    }
 
     // Which cells of each stream the child's verification reads: the proof's scalars and the seeds at their places,
     // the block groups' order but for the pull side's groups (upstream's `verify_tables` certifies the push and count
     // sides' only: pull's blocks mirror push's), every other stream whole.
-    let map = zk_placeholder_map(kbc_of(&program), &ok);
+    let map = zk_placeholder_map(kbc_of(program), ok);
     let pull_groups = ints(&map, "SIDE_GROUP_START")[1]..ints(&map, "SIDE_GROUP_START")[2];
     let (hints, layout) = verifier::zk::guest::hints_and_layout(program.bytecode(), &b1, &p1, None).unwrap();
     let summary = verifier::zk::guest::verify(program.bytecode(), &b1, &p1, None, &hints).unwrap();
     let scalars = summary.read.scalars.len();
     let seeds: Vec<usize> = layout.hidden.iter().copied().chain(layout.aux.clone()).collect();
-    let (_, honest) = leaf_witness_zk(&program, [F192::ZERO; 2], &children, &ok).unwrap();
+    let (_, honest) = leaf_witness_zk(program, [F192::ZERO; 2], &children, ok).unwrap();
     let (g, g_inv) = (count(1), F192::from(primitives::field::F64::G.inv()));
     assert_eq!(count(5) * g_inv, count(4));
     let mut cases: Vec<(String, usize, usize, Tamper)> = Vec::new();
@@ -373,9 +392,9 @@ fn refuses_tampered_hints(steps: usize) {
         }
     }
     // The leaf, its statement and its honest witness, once; each case a forged copy of the witness, on 8 threads.
-    let (leaf, _) = leaf_witness_zk(&program, [F192::ZERO; 2], &children, &ok).unwrap();
-    let guests = zk_guests(kbc_of(&program), &ok);
-    let statement = leaf.statement(guests, crate::tree::zk_iv(&program));
+    let (leaf, _) = leaf_witness_zk(program, [F192::ZERO; 2], &children, ok).unwrap();
+    let guests = zk_guests(kbc_of(program), ok);
+    let statement = leaf.statement(guests, crate::tree::zk_iv(program));
     let accepts = |hints: &Hints| execute(&guests.leaf, &hints.0, statement).is_ok();
     assert!(accepts(&honest));
     let accepted: Vec<bool> = std::thread::scope(|scope| {
@@ -416,14 +435,14 @@ fn refuses_tampered_hints(steps: usize) {
             ));
         }
     }
-    eprintln!("{steps} steps: tampered cells by stream (tried, accepted, free): {by_stream:?}");
+    eprintln!("{label}: tampered cells by stream (tried, accepted, free): {by_stream:?}");
     assert!(
         by_stream.contains_key("merkle_caps") && by_stream.contains_key("merkle_slots"),
-        "the opening's witness is tampered"
+        "{label}: the opening's witness is tampered"
     );
     assert!(
         wrong.is_empty(),
-        "{} tampers accepted where a check reads the cell, or refused where none does:\n{}",
+        "{label}: {} tampers accepted where a check reads the cell, or refused where none does:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
@@ -438,6 +457,99 @@ fn the_zk_leaf_refuses_tampered_hints() {
 #[test]
 fn the_zk_leaf_refuses_tampered_hints_at_an_odd_bus_depth() {
     refuses_tampered_hints(STEPS[1]);
+}
+
+/// A zk child read from TzEL's fixtures: the public input's bytes and halves, and the proof.
+type Fixture = ([u8; 32], [F192; 2], Vec<u8>);
+
+/// TzEL's 11 programs and two zk proofs of each at 1/16, from the directory `TZEL_ZK_FIXTURES` (TzEL's
+/// `circuit/examples/zk_agg_cost.rs`, `KIND=fixtures`): its guest `tzel.py`, compiled here per program, and per
+/// program and witness `w` the public input's 32 bytes and the proof, `<kind>_<n>_<w>.{pi,proof}`.
+fn tzel_fixtures() -> Vec<(String, Program, [Fixture; 2])> {
+    let dir = std::path::PathBuf::from(
+        std::env::var("TZEL_ZK_FIXTURES").expect("TZEL_ZK_FIXTURES, the directory of TzEL's zk proofs"),
+    );
+    let guest = std::fs::read_to_string(dir.join("tzel.py")).expect("the TzEL guest");
+    let programs = [
+        (3, 0),
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (1, 5),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+    ];
+    programs
+        .into_iter()
+        .map(|(kind, n): (u8, usize)| {
+            let map = BTreeMap::from([
+                ("KIND_PLACEHOLDER".to_string(), kind.to_string()),
+                ("N_INPUTS".to_string(), n.to_string()),
+            ]);
+            let ast = zkdsl_compiler::parse_with_replacements(&guest, &map).expect("parse the TzEL guest");
+            let program = Program::from(zkdsl_compiler::compile(&ast));
+            let fixture = |w: usize| -> Fixture {
+                let base = dir.join(format!("{kind}_{n}_{w}"));
+                let bytes: [u8; 32] = std::fs::read(base.with_extension("pi")).expect("a public input")[..]
+                    .try_into()
+                    .expect("32 bytes");
+                let limb = |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
+                let pi = [F192::new(limb(0), limb(1), 0), F192::new(limb(2), limb(3), 0)];
+                (bytes, pi, std::fs::read(base.with_extension("proof")).expect("a proof"))
+            };
+            (format!("kind {kind}, {n} inputs"), program, [fixture(1), fixture(2)])
+        })
+        .collect()
+}
+
+/// TzEL's 11 shapes (`TZEL_CHILDREN`), each on real zk proofs of its program at 1/16 in the leaf of
+/// `ZkShapes::TZEL`, as the tests above run the small program's: the proofs announce the program's entry, whatever
+/// the witness; a leaf of 1 and of 2 children accepts with no unconstrained read; `check::entry_is_native`;
+/// `check::rows_agree`; and [`tampered_hints_refused`] (a wrong `v*`, each other entry of the program's size, every
+/// hint tampered, each count off by one either way, the free set exact).
+///
+/// Run it with TzEL's proofs: in TzEL, `KIND=fixtures DIR=<dir> cargo run --release -p tzel-circuit --example
+/// zk_agg_cost`, then here `TZEL_ZK_FIXTURES=<dir> cargo test --release -p aggregation tzels_shapes --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "slow, and needs TzEL's zk proofs (TZEL_ZK_FIXTURES)"]
+fn tzels_shapes_pass_the_zk_leafs_tests() {
+    TieredProver::init();
+    let tzel = ZkShapes::TZEL;
+    let fixtures = tzel_fixtures();
+    let mut found = Vec::new();
+    for (label, program, [(b1, pi1, p1), (_, pi2, p2)]) in &fixtures {
+        let label = label.as_str();
+        let child = ZkChild::announced(program, pi1, p1).expect("a zk proof");
+        assert_eq!(
+            ZkChild::announced(program, pi2, p2).unwrap(),
+            child,
+            "{label}: one shape, whatever the witness"
+        );
+        assert!(TZEL_CHILDREN.contains(&child), "{label}: no entry for {child:?}");
+        found.push(child);
+
+        let one = run(program, &[(*pi1, p1.clone())], &tzel, &tzel, |_| ()).expect("the leaf accepts one child");
+        let two = run(program, &[(*pi1, p1.clone()), (*pi2, p2.clone())], &tzel, &tzel, |_| ())
+            .expect("the leaf accepts two children");
+        let entry = check::entry_is_native(program, pi1, p1, &tzel).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(entry, child, "{label}: the native stack's entry");
+        let report = check::rows_agree(program, pi1, p1, &tzel).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(report.rows > report.ring_rows);
+        eprintln!(
+            "{label}: leaf of 1 {one} cycles, of 2 {two}, per child {}; {report:?}",
+            two - one
+        );
+        tampered_hints_refused(label, program, b1, *pi1, p1, &tzel);
+    }
+    found.sort_by_key(|c| (c.kbc, c.log_memory, c.table_rows));
+    let mut baked = TZEL_CHILDREN.to_vec();
+    baked.sort_by_key(|c| (c.kbc, c.log_memory, c.table_rows));
+    assert_eq!(found, baked, "every entry is a program's");
 }
 
 /// A plain proof, and a zk proof at a rate no entry has, are refused.
