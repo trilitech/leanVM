@@ -298,8 +298,8 @@ N_COL_GROUPS = N_COL_GROUPS_PLACEHOLDER
 COL_GROUP_START = COL_GROUP_START_PLACEHOLDER  # a column group's first column, then N_COMMITTED_COLS
 PCS_MIN_MU = PCS_MIN_MU_PLACEHOLDER
 # Level 0's lanes, its leaves' words: the stack's 2^lane_folds rows. Its leaves lead with
-# fewer zero lanes than ZERO_LANES_CAP, half of them: every execution stacks above the PCS
-# floor, so its placed words fill more than half the stack.
+# fewer zero lanes than ZERO_LANES_CAP: half of them when every execution of the inner
+# bytecode stacks above the PCS floor, filling more than half the stack, else all of them.
 LANES_0 = LANES_0_PLACEHOLDER
 ZERO_LANES_CAP = ZERO_LANES_CAP_PLACEHOLDER
 # Global maxima; StackBuf frame sizes are parse-time, so they must be baked.
@@ -1796,8 +1796,8 @@ def open_stacked(m_idx: Const, rate_sel, fs0, target, commit_root_0, commit_root
     # = g^n, pinned by 0 <= placed + L - 1 - n L and 0 <= n L - placed, each a small g-power.
     # Those two pin only spread = lanes[0]^L, to g^(placed + a) for some 0 <= a < L: g has
     # odd order, so each such power has an L-th root. The range check on the zero lanes,
-    # 2^lane_folds - n, is what makes that root g^n, so n L = placed + a. 2^(m - 1) < placed
-    # <= 2^m puts the honest zero lanes under ZERO_LANES_CAP.
+    # 2^lane_folds - n, is what makes that root g^n, so n L = placed + a. placed <= 2^m, and
+    # 2^(m - 1) < placed above the PCS floor, put the honest zero lanes under ZERO_LANES_CAP.
     lane_folds = LIG_FOLDS[m_idx * LIG_MAX_LEVELS]
     lane_log = LIG_MIN_LOG_SIZE + m_idx - lane_folds
     lane_len = 2 ** lane_log

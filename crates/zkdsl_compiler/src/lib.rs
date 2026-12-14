@@ -49,9 +49,15 @@ pub use parser::{parse, parse_const, parse_with_constants, parse_with_replacemen
 /// Compile an [`Ast`] to a provable [`CompiledProgram`]. Panics on a malformed program
 /// (unbound variable, missing `main`, address overflow).
 pub fn compile(ast: &Ast) -> CompiledProgram {
+    compile_padded(ast, 0)
+}
+
+/// [`compile`], its bytecode padded to at least `2^min_log_size` instructions, the halt sentinel in the last slot:
+/// for programs that must share one bytecode size, such as the nodes of one recursion tree.
+pub fn compile_padded(ast: &Ast, min_log_size: usize) -> CompiledProgram {
     let (mut lowered, mut tables) = lower_all(ast);
     opt::optimize(&mut lowered, &mut tables);
-    assemble(lowered, tables)
+    assemble(lowered, tables, min_log_size)
 }
 
 /// Lower every function, `main` first.
@@ -110,7 +116,7 @@ fn lower_all(ast: &Ast) -> (Vec<Lowered>, JumpTables) {
 }
 
 /// Lay out the lowered functions and the jump tables, and resolve them to a [`CompiledProgram`].
-fn assemble(mut lowered: Vec<Lowered>, tables: JumpTables) -> CompiledProgram {
+fn assemble(mut lowered: Vec<Lowered>, tables: JumpTables, min_log_size: usize) -> CompiledProgram {
     // The tables sit past `main`'s own cells. At pc 0, in `main`'s frame (`fp = g^0`),
     // one `SET` per slot writes them, then falls through into `main`.
     let tables_base = lowered[0].frame_size;
@@ -161,7 +167,7 @@ fn assemble(mut lowered: Vec<Lowered>, tables: JumpTables) -> CompiledProgram {
     // The sentinel needs a slot of its own PAST all real code: pad from
     // total + 1, so a program of exactly 2^k instructions doesn't collide
     // its last instruction with the halt pc.
-    let bytecode_size = (total + 1).next_power_of_two();
+    let bytecode_size = (total + 1).next_power_of_two().max(1 << min_log_size);
     let sentinel = (bytecode_size - 1) as u32;
 
     // Resolve to bytecode + a hint map keyed by global pc.
