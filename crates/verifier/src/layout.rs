@@ -9,6 +9,7 @@ use crate::keccak::{
 use crate::multilinear::{Placement, log2_ceil, log2_strict, stack_offsets};
 use crate::value::Value;
 use crate::whir::INITIAL_FOLDING_FACTOR;
+use crate::zk::guest::GuestValue;
 use crate::zk::record::Sym;
 use crate::{VerifierError, require};
 use std::collections::BTreeMap;
@@ -244,6 +245,8 @@ pub struct Table {
     pub constraints: fn(&[E]) -> Vec<E>,
     /// The same constraints over a zk-mode walk's values.
     pub recorded_constraints: fn(&[Sym]) -> Vec<Sym>,
+    /// The same constraints over the guest-shaped model's values (`zk::guest`).
+    pub guest_constraints: fn(&[GuestValue]) -> Vec<GuestValue>,
 }
 
 impl Table {
@@ -665,6 +668,7 @@ pub fn tables() -> Vec<Table> {
         flushes,
         constraints: |_| vec![],
         recorded_constraints: |_| vec![],
+        guest_constraints: |_| vec![],
     };
     let named = |columns: &[&str]| columns.iter().map(|name| name.to_string()).collect();
     let mut keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak());
@@ -685,6 +689,7 @@ pub fn tables() -> Vec<Table> {
         Table {
             constraints: jump_constraints::<E>,
             recorded_constraints: jump_constraints::<Sym>,
+            guest_constraints: jump_constraints::<GuestValue>,
             ..table(OP_JUMP, named(JUMP_COLUMNS), flushes_jump())
         },
         keccak,

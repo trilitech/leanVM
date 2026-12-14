@@ -79,6 +79,7 @@ pub fn ring_switch<V: Value>(
 ) -> Result<(V, impl Fn(&[E]) -> E + use<V>), VerifierError> {
     transcript.grind_check(BATCH_GRINDING_BITS)?;
     let challenges = transcript.samples(2 * RING_MAP_WIDTH);
+    crate::zk::guest::note_ring_map(&challenges);
     let (f, g) = challenges.split_at(RING_MAP_WIDTH);
     let coefficients = ring_coefficients(f, g);
     let target = ring_target(s, &coefficients);

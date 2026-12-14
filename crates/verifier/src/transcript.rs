@@ -121,6 +121,8 @@ pub struct Transcript<'a> {
     /// A zk-mode walk's hidden section (`doc/zk-mode.md`): the scalars read now are hidden, and how many have been.
     hiding: bool,
     hidden: usize,
+    /// Where each hidden scalar sits among the scalars read, for the guest-shaped model's tamper tests.
+    hidden_at: Vec<usize>,
     /// A walk over a proof of zeros, which counts a zk-mode record's shape: it reads past the proof's end, and checks
     /// nothing a value decides.
     dry: bool,
@@ -135,6 +137,7 @@ impl<'a> Transcript<'a> {
             checked,
             hiding: false,
             hidden: 0,
+            hidden_at: Vec::new(),
             dry: false,
         }
     }
@@ -162,6 +165,7 @@ impl<'a> Transcript<'a> {
     pub fn next_value<V: Value>(&mut self) -> Result<V, VerifierError> {
         let sent = self.next_scalar()?;
         let key = self.hiding.then(|| {
+            self.hidden_at.push(self.read.scalars.len() - 1);
             self.hidden += 1;
             self.hidden - 1
         });
@@ -170,6 +174,16 @@ impl<'a> Transcript<'a> {
 
     pub fn next_values<V: Value>(&mut self, count: usize) -> Result<Vec<V>, VerifierError> {
         (0..count).map(|_| self.next_value()).collect()
+    }
+
+    /// Where each hidden scalar read so far sits among the scalars read.
+    pub fn hidden_at(&self) -> &[usize] {
+        &self.hidden_at
+    }
+
+    /// The proof's bytes not read yet, by either cursor.
+    pub fn remaining(&self) -> usize {
+        self.proof.len()
     }
 
     /// Whether the checks on the proof's values run: a checked walk's, but not a dry one's. The record's rows are made

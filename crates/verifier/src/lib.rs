@@ -42,7 +42,8 @@ pub use bus::{N_TREES as N_BUS_TREES, bus_grinding_bits};
 pub use hash::Digest;
 pub use multilinear::stack_offsets;
 pub use whir::{
-    Subspace, WhirConfig, ZK_PADDING_DEGREE, derive_config, derive_zk_config, subspace_roots, zk_padding_factor,
+    Subspace, WhirConfig, ZK_PADDING_DEGREE, ZK_PADDING_FACTORS, derive_config, derive_zk_config, subspace_roots,
+    zk_padding_factor,
 };
 
 use bus::{ColumnClaim, N_TREES, table_sumcheck, verify_bus_balance};
@@ -302,14 +303,29 @@ pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u
 /// level 0. A plain proof fails here, and a zk-mode proof fails [`verify_execution`].
 ///
 /// The [`Summary`]'s `read` holds the scalars as sent, the hidden ones under their keys, and its bytecode point is a
-/// plain proof's deferred claim only for a plain proof: a zk-mode summary must not feed an aggregation, which defers
-/// no zk-mode claim.
+/// plain proof's deferred claim only for a plain proof: an aggregation of zk-mode proofs takes
+/// [`verify_execution_zk_deferred`], whose bytecode value is public.
 pub fn verify_execution_zk(
     bytecode: &Bytecode,
     public_input: &[u8; 32],
     proof: &[u8],
 ) -> Result<Summary, VerifierError> {
     walk(bytecode, public_input, proof, true, true)
+}
+
+/// [`verify_execution_zk`] for an aggregation: the bus's bytecode claim is not evaluated but deferred, its value
+/// `bytecode_value` given by the caller, who must check it against the bytecode at the returned summary's
+/// `bytecode_point`, as an aggregation batches its children's claims. The record's
+/// bytecode row holds that value, so a proof verifies here iff it verifies in [`verify_execution_zk`] and
+/// `bytecode_value` is the bytecode's value at that point. The value and the point are functions of the public
+/// bytecode and the challenges: deferring them reveals nothing of the witness.
+pub fn verify_execution_zk_deferred(
+    bytecode: &Bytecode,
+    public_input: &[u8; 32],
+    proof: &[u8],
+    bytecode_value: E,
+) -> Result<Summary, VerifierError> {
+    zk::outer::verify_with(bytecode, public_input, proof, Some(bytecode_value))
 }
 
 /// NOT a verification: the [`Summary`] of `proof`, read out without checking it. An invalid proof is accepted.
@@ -461,6 +477,9 @@ pub(crate) fn walk_core<V: Value + 'static>(
         VerifierError::PcsInverseRate,
     )?;
     let mut layout = build_layout(bytecode, log_memory, &table_rows)?;
+    // A zk-mode walk for an aggregation takes the bytecode's value at its claim's point from its caller, who defers
+    // that claim: the record's bytecode row then holds that public value.
+    let deferred_bytecode_value = zk.as_ref().and_then(|section| section.deferred_bytecode_value);
     let mut zk = zk;
     // In zk mode, the record's counts, which size the key vector, and with it the zk stack (`doc/zk-mode.md`, "The zk
     // layout"): the plain stack's blocks are moved to the lanes its uniform ones leave free.
@@ -590,11 +609,11 @@ pub(crate) fn walk_core<V: Value + 'static>(
 
     // 8] The bus's bytecode claim, last: a pass over the bytecode.
     if transcript.checked() {
-        V::require_eq(
-            V::from(layout.bytecode.evaluate(&bus.bytecode_point)?),
-            bus.bytecode_value,
-            VerifierError::BytecodeValue,
-        )?;
+        let expected = match deferred_bytecode_value {
+            Some(value) => value,
+            None => layout.bytecode.evaluate(&bus.bytecode_point)?,
+        };
+        V::require_eq(V::from(expected), bus.bytecode_value, VerifierError::BytecodeValue)?;
     }
     Ok(Walked {
         log_memory: layout.log_memory,

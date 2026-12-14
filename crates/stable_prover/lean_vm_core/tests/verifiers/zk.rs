@@ -95,6 +95,55 @@ fn zk_proofs_verify_only_in_their_mode() {
     assert!(verify_zk(&program, &other, &proof).is_err(), "another statement");
 }
 
+/// An aggregation defers a zk-mode child's bytecode claim (`verifier::verify_execution_zk_deferred`): the proof
+/// verifies with the bytecode's value at the summary's point given, at the point `verify_execution_zk` finds, and is
+/// refused with any other value, as a lie about the deferred claim must be.
+#[test]
+fn a_zk_proof_verifies_with_its_bytecode_claim_deferred() {
+    let program = program();
+    let (secret, _) = two_witnesses();
+    let (proof, public_input) = prove_with(&program, secret, 1);
+    let input = public_input_bytes(&public_input);
+    let summary = verifier::verify_execution_zk(program.bytecode(), &input, &proof).expect("an honest zk proof");
+    let value = program.bytecode().evaluate(&summary.bytecode_point).unwrap();
+    let deferred = verifier::verify_execution_zk_deferred(program.bytecode(), &input, &proof, value)
+        .expect("the right deferred value");
+    assert_eq!(deferred.bytecode_point, summary.bytecode_point);
+    for wrong in [
+        value + verifier::E::ONE,
+        verifier::E::ZERO,
+        value * verifier::E::new(3, 5),
+    ] {
+        assert!(
+            verifier::verify_execution_zk_deferred(program.bytecode(), &input, &proof, wrong).is_err(),
+            "a wrong deferred value is refused"
+        );
+    }
+}
+
+/// The guest-shaped model (`verifier::zk::guest`) agrees with the record's verification at rates 1/4 and 1/8: it
+/// accepts the honest proof with its hints, refuses a wrong deferred bytecode value and every tampered hint, and
+/// both refuse a tampered scalar of every kind the model reads differently (hidden scalars, auxiliary values, the
+/// outer proof, the opening) and the opening's Merkle bytes. Every 37th of each kind, to keep a debug
+/// run short; the TzEL programs' test runs them all.
+#[test]
+fn the_guest_shaped_model_agrees_with_the_record() {
+    let program = program();
+    let (secret, _) = two_witnesses();
+    let (witness, public_input) = witness(secret);
+    let input = public_input_bytes(&public_input);
+    for rate in [2, 3] {
+        let (proof, _) = prove_zk(&program, &witness, public_input, rate, &mut ZkStream::new([7; 32])).unwrap();
+        let summary = verifier::verify_execution_zk(program.bytecode(), &input, &proof).unwrap();
+        let value = program.bytecode().evaluate(&summary.bytecode_point).unwrap();
+        let hints = verifier::zk::guest::hints(program.bytecode(), &input, &proof, None).unwrap();
+        let undeferred = verifier::zk::guest::verify(program.bytecode(), &input, &proof, None, &hints).unwrap();
+        assert_eq!(undeferred, summary, "the model's summary is the record's");
+        let report = verifier::zk::guest::check::agreement(program.bytecode(), &input, &proof, value, 37);
+        assert!(report.hidden_scalars > 0 && report.aux_scalars > 0 && report.opening_bytes > 0);
+    }
+}
+
 /// The default randomness, a seed from the operating system per stream: its proofs verify, pass the hiding checks at
 /// the first attempt, and two differ.
 #[test]
