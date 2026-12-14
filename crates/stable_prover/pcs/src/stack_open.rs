@@ -197,7 +197,8 @@ pub fn open_zk(
         .unwrap_or_else(|e| panic!("zk whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
     let group = group_claim(ps, &message, log_n);
     let claims: Vec<&StackClaim> = point_claims.iter().chain([&ood]).collect();
-    let n = ring.points.len() + claims.len() + 3;
+    let n = ring.points.len() + claims.len() + verifier::zk::outer::ZK_EXTRA_CLAIMS;
+    // The prover refuses a shape past the limit before it commits (`lean_vm_core`'s `zk_claims_fit`).
     assert!(n <= MAX_STACKED_CLAIMS);
     let lambdas = powers(ps.sample(), n);
     let mut dense = vec![F128::ZERO; 1 << log_n];

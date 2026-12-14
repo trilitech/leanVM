@@ -243,9 +243,20 @@ pub fn verify(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Res
     Ok(walked.summary(read))
 }
 
-/// A prover's count of the record, before it commits: the zk-mode walk over `prefix` (the proof up to the announced
-/// sizes, which fix the shape) then zeros. The record depends on the shape alone.
-pub fn dry_shape(bytecode: &Bytecode, public_input: &[u8; 32], prefix: &[u8]) -> Result<KeyShape, VerifierError> {
+/// What a prover's dry walk finds before it commits ([`dry_walk`]): the record's counts and the number of the plain
+/// claims the stack's opening batches (the ring switch's, the point claims and the OOD claim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DryWalk {
+    pub shape: KeyShape,
+    pub stack_claims: usize,
+}
+
+/// The claims a zk stack's opening batches past the plain ones: the row claim, the mask claim and the group claim.
+pub const ZK_EXTRA_CLAIMS: usize = 3;
+
+/// A prover's count of the record and of the opening's claims, before it commits: the zk-mode walk over `prefix` (the
+/// proof up to the announced sizes, which fix the shape) then zeros. Both depend on the shape alone.
+pub fn dry_walk(bytecode: &Bytecode, public_input: &[u8; 32], prefix: &[u8]) -> Result<DryWalk, VerifierError> {
     let iv = Digest(zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0));
     let mut transcript = Transcript::dry(prefix, iv, Digest(*public_input));
     let mut section = KeySection::default();
@@ -253,11 +264,19 @@ pub fn dry_shape(bytecode: &Bytecode, public_input: &[u8; 32], prefix: &[u8]) ->
         walk_core::<Sym>(bytecode, Digest(*public_input), &mut transcript, Some(&mut section))
     });
     walked?;
-    Ok(KeyShape {
-        hidden: recorder.hidden(),
-        aux: recorder.n_aux(),
-        rows: recorder.rows().len(),
+    Ok(DryWalk {
+        shape: KeyShape {
+            hidden: recorder.hidden(),
+            aux: recorder.n_aux(),
+            rows: recorder.rows().len(),
+        },
+        stack_claims: section.claims.len(),
     })
+}
+
+/// [`dry_walk`]'s record counts alone.
+pub fn dry_shape(bytecode: &Bytecode, public_input: &[u8; 32], prefix: &[u8]) -> Result<KeyShape, VerifierError> {
+    dry_walk(bytecode, public_input, prefix).map(|walk| walk.shape)
 }
 
 /// A prover's record of its own proof `prefix`, up to the bytecode's claim, with its `keys`: every node's value, the

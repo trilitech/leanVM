@@ -54,6 +54,9 @@ pub enum ProveError {
     /// A zk-mode proof's public challenges failed a hiding check (`pcs::zk_checks`) at every one of `attempts`
     /// attempts, each from fresh randomness. Each attempt fails with probability below `2^-49`.
     ZkChallengesRejected { attempts: usize },
+    /// The stack's opening would batch `claims` claims, more than the `MAX_STACKED_CLAIMS` every verifier accepts: in
+    /// zk mode, the plain claims and the row, mask and group claims.
+    TooManyClaims { claims: usize },
 }
 
 impl std::fmt::Display for ProveError {
@@ -77,6 +80,11 @@ impl std::fmt::Display for ProveError {
             Self::ZkChallengesRejected { attempts } => write!(
                 f,
                 "the zk-mode proof's challenges failed a hiding check at each of {attempts} attempts"
+            ),
+            Self::TooManyClaims { claims } => write!(
+                f,
+                "the opening would batch {claims} claims, more than the verifiable {}",
+                verifier::MAX_STACKED_CLAIMS
             ),
         }
     }
@@ -237,12 +245,15 @@ fn prove_execution(
     // In zk mode (`doc/zk-mode.md`, stages 2 and 3): the record's counts, from a dry walk of the shape, then the key
     // vector, which the zk stack commits with the data; the hidden section follows.
     let public_bytes = public_input_bytes(&public_input);
-    let (committed, keys) = match zk {
+    let (committed, keys, stack_claims) = match zk {
         Some(rng) => {
-            let shape = crate::stage!("Count the record", || {
-                verifier::zk::outer::dry_shape(program.bytecode(), &public_bytes, &ps.snapshot())
+            let dry = crate::stage!("Count the record", || {
+                verifier::zk::outer::dry_walk(program.bytecode(), &public_bytes, &ps.snapshot())
                     .expect("the dry walk of an announced shape")
             });
+            // The opening's claims are a function of the shape: refuse now rather than after the outer proof.
+            zk_claims_fit(dry.stack_claims)?;
+            let shape = dry.shape;
             let vector = crate::zk::KeyVector::draw(shape, rng);
             ps.add_scalars(&[shape.hidden, shape.aux, shape.rows].map(|count| F128::from_limbs([count as u64, 0])));
             let blocks: Vec<usize> = (w.layout.placements.iter())
@@ -264,11 +275,12 @@ fn prove_execution(
             ));
             ps.set_keys(vector.pads());
             ps.set_hiding(true);
-            (committed, Some((vector, stack)))
+            (committed, Some((vector, stack)), dry.stack_claims)
         }
         None => (
             crate::stage!("Commit", || pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate)),
             None,
+            0,
         ),
     };
 
@@ -307,6 +319,11 @@ fn prove_execution(
             // The verifier reads the ring switch's map here; the opening waits for the outer proof's key claims.
             let map = pcs::ring_map(&mut ps);
             assert_eq!(ps.keys_used(), vector.shape.hidden, "every hidden scalar takes its key");
+            assert_eq!(
+                ring.points.len() + slots.len() + 1,
+                stack_claims,
+                "the dry walk counted the opening's claims"
+            );
             drop(w.q);
             let outer = crate::stage!("Outer proof", || crate::zk::prove_outer(
                 &mut ps,
@@ -339,6 +356,16 @@ fn prove_execution(
         return Err(ProveError::ZkChallengesRejected { attempts: 1 });
     }
     Ok((ps.into_proof(), stats))
+}
+
+/// Whether a zk stack's opening of `stack_claims` plain claims (the ring switch's, the point claims and the OOD claim)
+/// stays within `MAX_STACKED_CLAIMS` once the row, mask and group claims join it.
+fn zk_claims_fit(stack_claims: usize) -> Result<(), ProveError> {
+    let claims = stack_claims + verifier::zk::outer::ZK_EXTRA_CLAIMS;
+    if claims > verifier::MAX_STACKED_CLAIMS {
+        return Err(ProveError::TooManyClaims { claims });
+    }
+    Ok(())
 }
 
 /// Everything the PCS has to open, in the order that feeds the batch's weights:
@@ -432,6 +459,21 @@ fn slot_claim(l: &Layout, col: usize, point: Vec<F128>) -> pcs::StackClaim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zk-mode opening batches the row, mask and group claims past the plain ones: a shape whose plain claims fit
+    /// `MAX_STACKED_CLAIMS` but not with those three is refused with an error when the zk layout is chosen, before the
+    /// commitment, not by a panic in the opening after the outer proof.
+    #[test]
+    fn a_zk_opening_past_the_claim_limit_is_refused() {
+        let (max, extra) = (verifier::MAX_STACKED_CLAIMS, verifier::zk::outer::ZK_EXTRA_CLAIMS);
+        assert!(zk_claims_fit(max - extra).is_ok());
+        for plain in max - extra + 1..=max + 1 {
+            assert!(
+                matches!(zk_claims_fit(plain), Err(ProveError::TooManyClaims { claims }) if claims == plain + extra),
+                "{plain} plain claims"
+            );
+        }
+    }
 
     /// `SET` of a prover word.
     fn set(o: u32, k: F128) -> Op {
