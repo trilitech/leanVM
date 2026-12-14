@@ -15,8 +15,8 @@ use crate::{Bytecode, StackClaim, Summary, VerifierError, require, verify_zk_ope
 pub const DUMMIES: usize = 6;
 
 /// The `E` elements whose `K`-coordinates are a key's upper words: `y` and `y^2`, with `E = K + K y + K y^2`.
-const Y: E = E::new(0, 1, 0);
-const Y2: E = E::new(0, 0, 1);
+pub(crate) const Y: E = E::new(0, 1, 0);
+pub(crate) const Y2: E = E::new(0, 0, 1);
 
 /// The record's counts, which fix the key vector's length and so the zk stack. The proof announces them before the
 /// stack's commitment, and the verifier's own walk must find the same.
@@ -57,15 +57,19 @@ impl KeyShape {
 /// stack's commitment, and the stack's root and claims, which the walk defers to the opening after the outer proof.
 pub struct KeySection<V> {
     pub shape: KeyShape,
+    /// The bytecode's value at the bus's bytecode point, when the caller defers that claim instead of the walk
+    /// evaluating it.
+    pub deferred_bytecode_value: Option<E>,
     pub stack: Option<ZkStack>,
-    root: Option<Digest>,
-    claims: Vec<StackClaim<'static, V>>,
+    pub(crate) root: Option<Digest>,
+    pub(crate) claims: Vec<StackClaim<'static, V>>,
 }
 
 impl<V> Default for KeySection<V> {
     fn default() -> Self {
         Self {
             shape: KeyShape::default(),
+            deferred_bytecode_value: None,
             stack: None,
             root: None,
             claims: Vec::new(),
@@ -211,9 +215,22 @@ pub fn opening_keys(
 
 /// Verify a zk-mode proof.
 pub fn verify(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Result<Summary, VerifierError> {
+    verify_with(bytecode, public_input, proof, None)
+}
+
+/// [`verify`], the bytecode's claim deferred at `deferred_bytecode_value` when given (`verify_execution_zk_deferred`).
+pub fn verify_with(
+    bytecode: &Bytecode,
+    public_input: &[u8; 32],
+    proof: &[u8],
+    deferred_bytecode_value: Option<E>,
+) -> Result<Summary, VerifierError> {
     let iv = Digest(zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0));
     let mut transcript = Transcript::new(proof, iv, Digest(*public_input), true);
-    let mut section = KeySection::default();
+    let mut section = KeySection {
+        deferred_bytecode_value,
+        ..KeySection::default()
+    };
     let (walked, mut recorder) = record(false, None, || {
         walk_core::<Sym>(bytecode, Digest(*public_input), &mut transcript, Some(&mut section))
     });

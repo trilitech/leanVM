@@ -4,6 +4,7 @@
 
 use crate::VerifierError;
 use crate::field::E;
+use crate::zk::guest::GuestValue;
 use crate::zk::record::Sym;
 use std::fmt::Debug;
 use std::iter::{Product, Sum};
@@ -78,6 +79,34 @@ impl Value for Sym {
         match self {
             Sym::Const(value) => Some(value),
             Sym::Node(_) => None,
+        }
+    }
+}
+
+impl Value for GuestValue {
+    fn square(self) -> Self {
+        self * self
+    }
+
+    fn require_eq(left: Self, right: Self, error: VerifierError) -> Result<(), VerifierError> {
+        crate::zk::guest::require_eq(left, right, error)
+    }
+
+    fn require_nonzero(self, error: VerifierError) -> Result<(), VerifierError> {
+        crate::zk::guest::require_nonzero(self, error)
+    }
+
+    fn read(sent: E, key: Option<usize>) -> Self {
+        match key {
+            Some(key) => crate::zk::guest::read_hidden(sent, key),
+            None => GuestValue::Const(sent),
+        }
+    }
+
+    fn public(self) -> Option<E> {
+        match self {
+            GuestValue::Const(value) => Some(value),
+            GuestValue::Lin { .. } => None,
         }
     }
 }
