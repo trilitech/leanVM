@@ -231,7 +231,7 @@ pub fn verify_with(
         deferred_bytecode_value,
         ..KeySection::default()
     };
-    let (walked, mut recorder) = record(false, None, || {
+    let (walked, recorder) = record(false, None, || {
         walk_core::<Sym>(bytecode, Digest(*public_input), &mut transcript, Some(&mut section))
     });
     let walked = walked?;
@@ -240,12 +240,25 @@ pub fn verify_with(
         recorder.hidden() == shape.hidden && recorder.n_aux() == shape.aux && recorder.rows().len() == shape.rows,
         VerifierError::ZkShape,
     )?;
+    verify_keys(&mut transcript, &mut section, recorder, walked.log_inv_rate)?;
+    let read = transcript.finish()?;
+    Ok(walked.summary(read))
+}
+
+/// A zk-mode proof past its walk: the auxiliary values, the outer Spartan, and the one opening.
+fn verify_keys(
+    transcript: &mut Transcript,
+    section: &mut KeySection<Sym>,
+    mut recorder: Recorder,
+    log_inv_rate: usize,
+) -> Result<(), VerifierError> {
+    let shape = section.shape;
     // The auxiliary values, under their keys.
     for j in 0..shape.aux {
         let sent = transcript.next_scalar()?;
         recorder.set_aux_sent(j, sent);
     }
-    let (rows, mask) = spartan::verify(&mut transcript, shape.n_rows())?;
+    let (rows, mask) = spartan::verify(transcript, shape.n_rows())?;
     // The one opening: the data's claims, their values moved onto the keys, then the row and mask claims on the keys.
     let stack = section.stack.take().expect("read with the counts");
     let root = section.root.expect("deferred by the walk");
@@ -255,12 +268,25 @@ pub fn verify_with(
         .chain([(none(), E::ZERO), (none(), E::ZERO)])
         .collect();
     let keys_stack = stack.clone();
-    verify_zk_opening(&mut transcript, root, &stack, walked.log_inv_rate, claims, |scales| {
+    verify_zk_opening(transcript, root, &stack, log_inv_rate, claims, |scales| {
         let (entries, value) = opening_keys(&recorder, shape, &values, &scales[..values.len() + 2], &rows, &mask);
         (value, Box::new(move |x| entry_weight(&entries, &keys_stack, x)))
-    })?;
-    let read = transcript.finish()?;
-    Ok(walked.summary(read))
+    })
+}
+
+/// The front scalars a zk-mode proof whose announcement and record's counts are `prefix` reads, the opening's
+/// included: the whole verification, dry (the prefix, then zeros). A function of the shape alone, which an
+/// aggregation guest's proof stream must hold.
+pub fn dry_front_scalars(bytecode: &Bytecode, prefix: &[u8]) -> Result<usize, VerifierError> {
+    let public_input = Digest([0; 32]);
+    let iv = Digest(zk_fiat_shamir_iv(&bytecode.fiat_shamir_iv.0));
+    let mut transcript = Transcript::dry(prefix, iv, public_input);
+    let mut section = KeySection::default();
+    let (walked, recorder) = record(true, None, || {
+        walk_core::<Sym>(bytecode, public_input, &mut transcript, Some(&mut section))
+    });
+    verify_keys(&mut transcript, &mut section, recorder, walked?.log_inv_rate)?;
+    Ok(transcript.scalars_read())
 }
 
 /// What a prover's dry walk finds before it commits ([`dry_walk`]): the record's counts and the number of the plain
