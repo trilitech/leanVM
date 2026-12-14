@@ -89,6 +89,8 @@ pub enum VerifierError {
     CommittedSize,
     StackedClaims,
     BytecodeShape,
+    /// A zk-mode proof's outer challenge `alpha` is zero, the outer proof's error event: the mask would be lost.
+    ZkZeroChallenge,
 }
 
 impl std::fmt::Display for VerifierError {
@@ -120,6 +122,7 @@ impl std::fmt::Display for VerifierError {
             Self::CommittedSize => "committed size outside the PCS window",
             Self::StackedClaims => "too many stacked claims",
             Self::BytecodeShape => "bytecode is not the encoding of a program",
+            Self::ZkZeroChallenge => "zk-mode outer challenge alpha is zero",
         };
         f.write_str(message)
     }

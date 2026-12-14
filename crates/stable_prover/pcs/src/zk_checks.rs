@@ -533,9 +533,11 @@ pub(crate) fn assert_shown(opening: &Opening<'_>, message: &[F64], sent: &[F192]
     assert_eq!(&total[..], sent, "the shown map is not what level 0 sent");
 }
 
-/// The zk opening's checks, K'2 (which gives K'1) and K'3, once level 0's rounds are done.
+/// The zk opening's checks, K'2 (which gives K'1) and K'3, once level 0's rounds are done, and that the group claim's
+/// batching power `lambda_g` is nonzero: at zero, `mu` would drop out of what [`ShownMap`] maps, and K'3 would not be
+/// the exact predicate on what level 0 shows.
 pub(crate) fn zk_opening_ok(opening: &Opening<'_>) -> bool {
-    if !uniform_lanes_span_e(opening.fc) {
+    if opening.group_scale == F192::ZERO || !uniform_lanes_span_e(opening.fc) {
         return false;
     }
     let shown = shown_map(opening);
