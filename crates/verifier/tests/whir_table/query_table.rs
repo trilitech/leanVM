@@ -97,3 +97,49 @@ fn lean_constants_match_rust() {
         );
     }
 }
+
+#[test]
+fn whir_zk_query_table_matches_the_search() {
+    for (rate, log_n) in shapes() {
+        let levels = search::zk_levels(log_n, rate);
+        let queries: Option<Vec<usize>> = levels
+            .as_ref()
+            .map(|levels| levels.iter().map(|lv| lv.queries).collect());
+        assert_eq!(
+            verifier::whir_zk_queries(log_n, rate),
+            queries.as_deref(),
+            "rate {rate}, log_n {log_n}: crates/verifier's WHIR_QUERIES_ZK is stale, regenerate it with print_whir_zk_query_table"
+        );
+        if let Some(levels) = levels {
+            let config = verifier::derive_zk_config(log_n, rate).unwrap();
+            assert_eq!(
+                (config.padding, config.folds, config.log_inv_rates),
+                (
+                    levels[0].padding,
+                    levels.iter().map(|lv| lv.k).collect(),
+                    levels.iter().map(|lv| lv.log_inv_rate).collect()
+                ),
+                "rate {rate}, log_n {log_n}: level 0's padding or the ladder"
+            );
+        }
+    }
+}
+
+/// Regenerates `WHIR_QUERIES_ZK` in `crates/verifier/src/whir.rs`, which the pin above checks.
+/// `cargo test --release -p verifier --test whir_table print_whir_zk_query_table -- --ignored --nocapture`
+#[test]
+#[ignore = "manual table regeneration"]
+fn print_whir_zk_query_table() {
+    for rate in MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE {
+        let row: Vec<String> = (MIN_STACKED_LOG..=MAX_STACKED_LOG)
+            .map(|log_n| match search::zk_levels(log_n, rate) {
+                Some(levels) => {
+                    let counts: Vec<String> = levels.iter().map(|lv| lv.queries.to_string()).collect();
+                    format!("Some(&[{}])", counts.join(","))
+                }
+                None => "None".to_string(),
+            })
+            .collect();
+        println!("    [{}],", row.join(", "));
+    }
+}

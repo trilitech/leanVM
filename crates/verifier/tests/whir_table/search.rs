@@ -75,6 +75,8 @@ fn clears(bits: f64, target: f64) -> bool {
 struct Code {
     log_inv_rate: usize,
     log_msg_cols: usize,
+    /// The degree past `2^kappa - 1`: a zk-mode level 0's padding, zero elsewhere.
+    padding: usize,
     eta: f64,
 }
 
@@ -83,9 +85,10 @@ impl Code {
         ((self.log_msg_cols + self.log_inv_rate) as f64).exp2()
     }
 
-    /// `rho = (2^kappa - 1) / n`: \[BCHKS25\] bound the degree, `2^kappa - 1`, not the dimension.
+    /// `rho = (2^kappa - 1 + padding) / n`: \[BCHKS25\] bound the degree, `2^kappa - 1` past any padding, not the
+    /// dimension.
     fn rho(&self) -> f64 {
-        ((self.log_msg_cols as f64).exp2() - 1.0) / self.block_len()
+        ((self.log_msg_cols as f64).exp2() - 1.0 + self.padding as f64) / self.block_len()
     }
 
     /// The radius `gamma = 1 - sqrt(rho) - eta`.
@@ -150,6 +153,8 @@ pub(crate) struct WhirLevelConfig {
     mu: usize,
     /// Query count `t`, the least that clears the query message.
     pub(crate) queries: usize,
+    /// Coefficients each lane carries past its `2^kappa`: a zk-mode level 0's padding, zero elsewhere.
+    pub(crate) padding: usize,
 }
 
 /// The level ladder, `(log_inv_rate, log_msg_cols, k)` per level: L0 folds [`INITIAL_FOLDING_FACTOR`] lanes, every
@@ -172,10 +177,11 @@ fn derive_ladder(log_n: usize, log_inv_rate: usize) -> Vec<(usize, usize, usize)
 }
 
 /// The least `eta` with `theta = m`, the largest radius at that parameter.
-fn eta_for_theta(log_inv_rate: usize, log_msg_cols: usize, m: usize) -> Code {
+fn eta_for_theta(log_inv_rate: usize, log_msg_cols: usize, padding: usize, m: usize) -> Code {
     let mut code = Code {
         log_inv_rate,
         log_msg_cols,
+        padding,
         eta: 0.0,
     };
     code.eta = code.rho().sqrt() / m as f64;
@@ -189,10 +195,16 @@ fn eta_for_theta(log_inv_rate: usize, log_msg_cols: usize, m: usize) -> Code {
 /// The slack with the fewest queries, ties to the smallest `theta`, among those whose level-local entries (the fold
 /// rounds, the OOD point and level 0's batching) clear the target, with that count before the next level's batching
 /// joins the query message.
-fn search_level(log_inv_rate: usize, log_msg_cols: usize, k: usize, level0: bool) -> Option<(Code, usize)> {
+fn search_level(
+    log_inv_rate: usize,
+    log_msg_cols: usize,
+    k: usize,
+    level0: bool,
+    padding: usize,
+) -> Option<(Code, usize)> {
     let mut best: Option<(Code, usize)> = None;
     for m in 3..=MAX_THETA {
-        let code = eta_for_theta(log_inv_rate, log_msg_cols, m);
+        let code = eta_for_theta(log_inv_rate, log_msg_cols, padding, m);
         if code.gamma() <= 0.0 {
             continue;
         }
@@ -210,20 +222,23 @@ fn search_level(log_inv_rate: usize, log_msg_cols: usize, k: usize, level0: bool
     best
 }
 
-/// The levels of a `2^log_n`-word stack at L0 rate `2^-log_inv_rate`: every entry clears its budget, with the fewest
-/// queries per level. `None` when some level has no slack or query count that does.
-fn derive(log_n: usize, log_inv_rate: usize) -> Option<Vec<WhirLevelConfig>> {
+/// The levels of a `2^log_n`-word stack at L0 rate `2^-log_inv_rate`, level 0's lanes `padding` coefficients past
+/// their power of two: every entry clears its budget, with the fewest queries per level. `None` when some level has
+/// no slack or query count that does.
+fn derive(log_n: usize, log_inv_rate: usize, padding: usize) -> Option<Vec<WhirLevelConfig>> {
     let mut levels = derive_ladder(log_n, log_inv_rate)
         .into_iter()
         .enumerate()
         .map(|(i, (log_inv_rate, log_msg_cols, k))| {
-            let (code, queries) = search_level(log_inv_rate, log_msg_cols, k, i == 0)?;
+            let padding = if i == 0 { padding } else { 0 };
+            let (code, queries) = search_level(log_inv_rate, log_msg_cols, k, i == 0, padding)?;
             Some(WhirLevelConfig {
                 log_inv_rate,
                 k,
                 code,
                 mu: log_msg_cols + k,
                 queries,
+                padding,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -243,8 +258,27 @@ fn derive(log_n: usize, log_inv_rate: usize) -> Option<Vec<WhirLevelConfig>> {
 
 /// The production levels of a shape in the window.
 pub(crate) fn levels(log_n: usize, log_inv_rate: usize) -> Vec<WhirLevelConfig> {
-    derive(log_n, log_inv_rate)
+    derive(log_n, log_inv_rate, 0)
         .unwrap_or_else(|| panic!("rate {log_inv_rate}, log_n {log_n}: no config clears {SECURITY_BITS} bits"))
+}
+
+/// The zk-mode levels of a shape (`doc/zk-mode.md`, "Soundness"): level 0's lanes padded by `npad = q_0 +
+/// ZK_PADDING_EXTRA` coefficients times `What_kappa(X + s)`, of degree `2^kappa`, so analysed at degree
+/// `2^kappa - 1 + npad`, `q_0` its own query count at that degree, the least fixed point from no padding up. `None`
+/// when the padded code clears the target at no slack: the zk layout then takes a larger stack.
+pub(crate) fn zk_levels(log_n: usize, log_inv_rate: usize) -> Option<Vec<WhirLevelConfig>> {
+    let mut padding = 0;
+    loop {
+        let levels = derive(log_n, log_inv_rate, padding)?;
+        let next = levels[0].queries + verifier::ZK_PADDING_EXTRA;
+        if next == padding {
+            return Some(levels);
+        }
+        padding = next;
+        if padding > 1 << (log_n - INITIAL_FOLDING_FACTOR) {
+            return None;
+        }
+    }
 }
 
 /// One shape's levels and the bits each entry clears, from `WHIR_NUM_VARS` (default 22) and `WHIR_LOG_INV_RATE`
