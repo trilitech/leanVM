@@ -10,10 +10,10 @@
 //! It ends in two linear claims on the key vector, which the stack's opening discharges: the rows' sides at `r` batched
 //! by `gamma`, and the mask at `r`.
 
-use crate::VerifierError;
 use crate::field::E;
 use crate::multilinear::poly_eval;
 use crate::transcript::Transcript;
+use crate::{VerifierError, require};
 
 /// The rows' claim: `sum_x eq(point, x) (A_x + gamma B_x + gamma^2 C_x) . z = value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +58,9 @@ pub fn verify(transcript: &mut Transcript, n_rows: usize) -> Result<(RowClaim, M
     let tau = transcript.samples(l);
     let mask_sum = transcript.next_scalar()?;
     let alpha = transcript.sample();
+    // A zero alpha is the protocol's error event, which the honest prover restarts on (Lemma S's check): the rounds
+    // would not carry the mask, and `g(r)` below would divide by zero.
+    require(alpha != E::ZERO, VerifierError::ZkZeroChallenge)?;
     // The system's sum is zero, so the claim is the mask's alone.
     let mut claim = alpha * mask_sum;
     let mut r = Vec::with_capacity(l);
@@ -69,7 +72,7 @@ pub fn verify(transcript: &mut Transcript, n_rows: usize) -> Result<(RowClaim, M
     }
     let sides = transcript.next_scalars(3)?;
     let (a, b, c) = (sides[0], sides[1], sides[2]);
-    // claim = F(r) + alpha g(r), so g(r) = (claim + a b + c) / alpha. A zero alpha is the protocol's error event.
+    // claim = F(r) + alpha g(r), so g(r) = (claim + a b + c) / alpha, alpha nonzero.
     let mask = (claim + a * b + c) * alpha.inv();
     let gamma = transcript.sample();
     Ok((
