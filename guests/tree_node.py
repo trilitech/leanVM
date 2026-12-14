@@ -32,8 +32,8 @@ def main():
     hint_witness(meta, "tree_node_meta")  # n_children, leaves, iv_F, iv_L, iv_I, h_in
     n_g = meta[0]
     leaves = meta[1]  # 1: the children are leaves; 0: internal nodes
-    assert log(n_g) < MAX_RECURSIONS + 1
-    assert n_g != 1
+    # 2 to MAX_RECURSIONS children, as the host builds a node: n - 2 below MAX_RECURSIONS - 1.
+    assert log(n_g * INV_GEN ** 2) < MAX_RECURSIONS - 1
     assert leaves * leaves == leaves
     # Every HeapBuf's size is computed before the first call.
     chain = HeapBuf((n_g * GEN) ** 2)

@@ -1,5 +1,6 @@
 use super::*;
 use lean_vm_core::StableProver;
+use lean_vm_core::cpu::execute;
 use std::collections::BTreeMap;
 use zkdsl_compiler::compile;
 
@@ -117,6 +118,13 @@ fn a_tree_of_foreign_children_aggregates() {
     let (node, mut hints) = node_witness::<StableProver>(guests, iv, &program, &leaves[..2]).expect("a node");
     *hints.entry_mut("tree_child_f", 1).last_mut().unwrap() += F192::ONE;
     assert!(prove::<StableProver>(&guests.node, hints, node.statement(guests, iv), 2).is_err());
+    // The guest refuses a node of one child, which the host does not build.
+    assert!(node_witness::<StableProver>(guests, iv, &program, &leaves[..1]).is_err());
+    let (node, hints) = node_witness_of_any::<StableProver>(guests, iv, &program, &leaves[..1]).expect("a witness");
+    assert!(
+        execute(&guests.node, &hints.0, node.statement(guests, iv)).is_err(),
+        "a node of one child"
+    );
 }
 
 /// A node whose proof verifies but whose deferred claim is wrong is refused by [`TreeProof::verify`], and only by its
