@@ -420,6 +420,17 @@ fn node_witness(
     if children.len() < 2 || children.len() > super::MAX_RECURSIONS {
         return Err(AggregateError::InvalidInput("2 to MAX_RECURSIONS children"));
     }
+    node_witness_of_any(guests, iv, program, children)
+}
+
+/// [`node_witness`] over any number of children, for a test to show the guest refuses a count the host does not
+/// build.
+fn node_witness_of_any(
+    guests: &Guests,
+    iv: [F192; 2],
+    program: &Program,
+    children: &[TreeProof],
+) -> Result<(TreeProof, Hints), AggregateError> {
     let leaves = children[0].is_leaf();
     if children.iter().any(|child| child.is_leaf() != leaves) {
         return Err(AggregateError::InvalidInput(
