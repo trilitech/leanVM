@@ -7,8 +7,8 @@
 //! committed with the keys, has its eq-weighted sum sent, and the rounds run on `F + alpha g`. The final sides
 //! `(a, b, c)` are sent, hidden by the two dummy rows.
 //!
-//! It ends in two linear claims on the key commitment, which the caller discharges: the rows' sides at `r` batched by
-//! `gamma`, and the mask at `r`.
+//! It ends in two linear claims on the key vector, which the stack's opening discharges: the rows' sides at `r` batched
+//! by `gamma`, and the mask at `r`.
 
 use crate::VerifierError;
 use crate::field::E;
@@ -51,8 +51,8 @@ pub fn mask_weight(r: &[E]) -> Vec<E> {
     weight
 }
 
-/// Read the outer proof of a system of `n_rows` rows: the grind and `tau`, the mask's sum, `alpha`, the rounds, the final sides and
-/// `gamma`. Returns the claims the caller checks against the key commitment.
+/// Read the outer proof of a system of `n_rows` rows: the grind and `tau`, the mask's sum, `alpha`, the rounds, the
+/// final sides and `gamma`. Returns the claims the stack's opening checks on the key vector.
 pub fn verify(transcript: &mut Transcript, n_rows: usize) -> Result<(RowClaim, MaskClaim), VerifierError> {
     let l = log_rows(n_rows);
     // `tau`'s error: a nonzero multilinear in it, of total degree `l`, vanishes with probability `l / |E|`.

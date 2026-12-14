@@ -1,9 +1,10 @@
 //! The zk mode's public parts (`doc/zk-mode.md`): its Fiat-Shamir IV, its stack, and the randomness stream its
 //! prover draws from.
 //!
-//! A zk-mode proof is the plain protocol over a hiding commitment (level 0's lanes padded past their power of two and
-//! a group of four uniform lanes after the data), with the reductions' scalars under one-time pads whose keys are
-//! committed, and an outer proof ([`outer`]) that the verifier's checks on the padded values hold.
+//! A zk-mode proof is the plain protocol over a hiding commitment (every level-0 lane padded past its power of two, the
+//! data moved around uniform lanes, the key vector in a block of its own), with the reductions' scalars under
+//! one-time pads whose keys the same stack commits, an outer proof ([`outer`]) that the verifier's checks on the
+//! padded values hold, and the stack's one opening in the clear.
 
 pub mod outer;
 pub mod record;
@@ -22,7 +23,7 @@ pub fn zk_fiat_shamir_iv(iv: &[u8; 32]) -> [u8; 32] {
     keccak_hash(&[ZK_TAG, iv].concat()).0
 }
 
-/// The words of a zk-mode level-0 leaf's salt, uniform and drawn by the prover (`doc/zk-mode.md`, "The salts"): an
+/// The words of a zk-mode level-0 leaf's salt, uniform and drawn by the prover (`doc/zk-mode.md`, "Commit"): an
 /// unopened leaf keeps 256 bits of min-entropy whatever the rest of the proof reveals.
 pub const SALT_WORDS: usize = 4;
 
@@ -36,7 +37,7 @@ pub const UNIFORM_LANES: [usize; 8] = [0, 1, 2, 3, 51, 55, 59, 63];
 /// A zk stack commits every level-0 lane: its last uniform lane is the last lane.
 pub const ZK_LANES: usize = 1 << INITIAL_FOLDING_FACTOR;
 
-/// A zk-mode stack (`doc/zk-mode.md`, "The one-key stack"): the plain stack's data, its lanes moved to the lanes the
+/// A zk-mode stack (`doc/zk-mode.md`, "The zk layout"): the plain stack's data, its lanes moved to the lanes the
 /// uniform ones leave free, the key vector in a block of its own, and the [`UNIFORM_LANES`]. Every lane is committed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkStack {
@@ -122,7 +123,7 @@ fn place_lanes(block_logs: &[usize], lane_vars: usize, key_words: usize) -> Opti
 /// The zk-mode stack of a plain layout whose stacked blocks are `2^log` words each (`block_logs`), of
 /// `2^stack_log` words, with a key vector of `key_words` words: the least stack of at least that size and
 /// `MIN_STACKED_LOG` whose free lanes hold the plain lanes and the key block, with a zk query table at
-/// `log_inv_rate` (`doc/zk-mode.md`, "The one-key stack"). `None` when no stack in the window has both.
+/// `log_inv_rate` (`doc/zk-mode.md`, "The zk layout"). `None` when no stack in the window has both.
 pub fn zk_stack(block_logs: &[usize], stack_log: usize, key_words: usize, log_inv_rate: usize) -> Option<ZkStack> {
     (stack_log.max(MIN_STACKED_LOG)..=MAX_STACKED_LOG).find_map(|log| {
         whir_zk_queries(log, log_inv_rate)?;
@@ -136,7 +137,7 @@ pub fn zk_stack(block_logs: &[usize], stack_log: usize, key_words: usize, log_in
 }
 
 /// The source of a zk-mode prover's randomness: uniform 64-bit words, each one `K` element. The prover draws in the
-/// order `doc/zk-mode.md` gives ("Commit"), on one thread.
+/// order `doc/zk-mode.md` gives ("The randomness"), on one thread.
 pub trait ZkRandomness {
     fn next_word(&mut self) -> u64;
 }

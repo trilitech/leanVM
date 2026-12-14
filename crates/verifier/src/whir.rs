@@ -58,7 +58,7 @@ pub struct WhirConfig {
 }
 
 /// A zk-mode level 0 pads each lane by its query count plus this many coefficients, so that every lane keeps two
-/// uniform padding coefficients past those its opened symbols fix (`doc/zk-mode.md`, "What stage 1 hides").
+/// uniform padding coefficients past those its opened symbols fix (`doc/zk-mode.md`, "What level 0 hides").
 pub const ZK_PADDING_EXTRA: usize = 2;
 
 /// The subspace polynomials whose shifts multiply a zk-mode level 0's paddings besides `What_kappa`'s: `What_1 What_2`,
@@ -298,7 +298,7 @@ struct GluedClaim {
 ///
 /// In zk mode (`zk`), level 0's lanes are padded (`doc/zk-mode.md`, "Commit"): right after level 0's fold rounds
 /// the prover sends the paddings folded as the lanes are, and each level-0 row also takes the padding's share off.
-/// Every message is in the clear: the zk stack's layout masks them (`doc/zk-mode.md`, "The one-key stack"). The claim
+/// Every message is in the clear: the zk stack's layout masks them (`doc/zk-mode.md`, "The zk layout"). The claim
 /// is a [`Value`], so that a plain walk may carry it over any arithmetic.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_whir<V: Value>(
@@ -352,7 +352,7 @@ pub fn verify_whir<V: Value>(
         // Level 0 committed the K witness, one leaf word per lane; every deeper
         // level a folded E one, two words per lane.
         // A level-0 leaf is its row behind the zero words of the lanes the commitment leaves out.
-        // A zk-mode level-0 row is its salt, then the lanes (`doc/zk-mode.md`, "The salts").
+        // A zk-mode level-0 row is its salt, then the lanes (`doc/zk-mode.md`, "Commit").
         let salt = if zk && level == 0 { crate::zk::SALT_WORDS } else { 0 };
         let leaf_words = if level == 0 {
             salt + (1 << fold_count)

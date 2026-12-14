@@ -174,11 +174,11 @@ pub(crate) fn verify_stacked_opening<V: Value>(
     )
 }
 
-/// A zk stack's opening (`doc/zk-mode.md`, "The one-key opening"), in the clear: the group claim first (a point `p`
-/// of a lane's variables and a scalar `c_j` per uniform lane, the value `sum_j c_j lane_j(p)`, a grind of
-/// `BATCH_GRINDING_BITS`), then the batching challenge, whose powers batch `claims` and the group claim, last.
-/// `extra` is a part of the batched claim that depends on the powers: given them, the value it adds to the target
-/// and the weight it adds to the basis.
+/// A zk stack's opening (`doc/zk-mode.md`, "The stack's opening in zk mode" and "The group claim"), in the clear: the
+/// group claim first (a point `p` of a lane's variables and a scalar `c_j` per uniform lane, the value
+/// `sum_j c_j lane_j(p)`, a grind of `BATCH_GRINDING_BITS`), then the batching challenge, whose powers batch `claims`
+/// and the group claim, last. `extra` is a part of the batched claim that depends on the powers: given them, the value
+/// it adds to the target and the weight it adds to the basis.
 pub(crate) fn verify_zk_opening(
     transcript: &mut Transcript,
     root: Digest,
@@ -462,8 +462,8 @@ pub(crate) fn walk_core<V: Value + 'static>(
     )?;
     let mut layout = build_layout(bytecode, log_memory, &table_rows)?;
     let mut zk = zk;
-    // In zk mode, the record's counts, which size the key vector, and with it the zk stack (`doc/zk-mode.md`, "The
-    // one-key stack"): the plain stack's blocks are moved to the lanes its uniform ones leave free.
+    // In zk mode, the record's counts, which size the key vector, and with it the zk stack (`doc/zk-mode.md`, "The zk
+    // layout"): the plain stack's blocks are moved to the lanes its uniform ones leave free.
     if let Some(section) = zk.as_deref_mut() {
         let shape = section.read_counts(transcript)?;
         let stack = zk::zk_stack(
@@ -492,7 +492,7 @@ pub(crate) fn walk_core<V: Value + 'static>(
 
     // In zk mode, the hidden section: every scalar up to the Keccak reduction's slices travels under its key. The
     // stack's OOD sample, which binds the keys with the data, leaves every later challenge a single key vector to
-    // face (`doc/zk-mode.md`, "Soundness").
+    // face (`doc/zk-mode.md`, section 4.8).
     if zk.is_some() {
         transcript.set_hiding(true);
     }

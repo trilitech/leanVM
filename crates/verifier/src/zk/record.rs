@@ -25,7 +25,7 @@ pub enum Sym {
     Node(u32),
 }
 
-/// A variable of the record, each a key of the key commitment: a dummy operand of the outer proof, the `i`-th hidden
+/// A variable of the record, each an entry of the key vector: a dummy operand of the outer proof, the `i`-th hidden
 /// scalar's pad, or the `j`-th auxiliary value's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Var {

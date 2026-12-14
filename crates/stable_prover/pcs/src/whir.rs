@@ -405,9 +405,8 @@ pub(crate) type HidingCheck<'a> = dyn Fn(&[FoldChallenges]) -> bool + 'a;
 /// Prove the weighted claim `<W, f>` on the stack `f` committed in `committed`, `level0` holding its lanes and the
 /// weight `W` as terms. The caller has bound the commitment and every claim the weight batches.
 ///
-/// A zk-mode opening (`committed` padded) sends `padfold` after level 0's rounds; with `hide`, the stack's, level 0's
-/// tables, `padfold` and high part go under the transcript's keys (`doc/zk-mode.md`, "The stack's opening in zk
-/// mode").
+/// A zk-mode opening (`committed` padded) sends `padfold` after level 0's rounds, every message in the clear
+/// (`doc/zk-mode.md`, "The stack's opening in zk mode").
 ///
 /// `check`, a zk-mode opening's hiding check (`crate::zk_checks`), runs on level 0's challenges once its rounds are
 /// done; if it fails the transcript is marked rejected and the caller proves again.
@@ -416,11 +415,9 @@ pub(crate) fn open(
     config: &WhirConfig,
     mut level0: impl Level0,
     committed: ProverData,
-    hide: bool,
     check: Option<&HidingCheck<'_>>,
 ) {
     let levels = config.folds.len();
-    ps.set_hiding(hide);
     let lane_challenges = fold_rounds(ps, &mut level0, 0, config.folds[0]);
     if let Some(check) = check
         && !check(&lane_challenges)
@@ -437,7 +434,6 @@ pub(crate) fn open(
         let padfold = forge::apply(&mut p, &w, padfold, &lane_challenges, config.log_inv_rates[0]);
         ps.add_scalars(&padfold);
     }
-    ps.set_hiding(false);
     let mut oracle = committed;
     for level in 0..levels {
         if level > 0 {
@@ -469,9 +465,7 @@ pub(crate) fn open(
         let next = tracing::info_span!("Commit", level = level + 1)
             .in_scope(|| commit_ext(&p, mu - k, k, config.log_inv_rates[level + 1]));
         ps.add_root(&next.root());
-        ps.set_hiding(hide && level == 0);
         ps.add_scalars(&high);
-        ps.set_hiding(false);
 
         // (ood) The message's value at a point the next level's list is bound by.
         ps.grind(OOD_GRINDING_BITS);

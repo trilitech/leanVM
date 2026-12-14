@@ -62,8 +62,8 @@ pub struct Committed {
     log_n: usize,
     log_inv_rate: usize,
     ood: StackClaim,
-    /// A zk-mode commitment's message: the data, the zero lanes and the random group, which [`open`] folds in place of
-    /// its caller's stack.
+    /// A zk-mode commitment's message: the zk stack's words (the data and the keys in their lanes, the uniform lanes,
+    /// zero elsewhere), which [`open_zk`] folds.
     zk_message: Option<Vec<F64>>,
     /// A zk-mode commitment's layout.
     zk: Option<ZkStack>,
@@ -92,7 +92,7 @@ pub fn commit(ps: &mut ProverState, stack: &[F64], log_n: usize, log_inv_rate: u
     }
 }
 
-/// [`commit`] in zk mode (`doc/zk-mode.md`, "Commit" and "The one-key stack"): the stack `zk` lays out, the plain
+/// [`commit`] in zk mode (`doc/zk-mode.md`, "Commit" and "The zk layout"): the stack `zk` lays out, the plain
 /// stack's words `stack` in the lanes its lane map gives, the key words `keys` from its key block, its uniform lanes,
 /// every lane padded, every level-0 leaf salted, the randomness drawn from `rng` in the note's order: the uniform
 /// lanes' words, lane by lane, then each lane's padding, lane 0 first, then each leaf's salt, leaf 0 first.
@@ -168,12 +168,11 @@ fn group_claim(ps: &mut ProverState, message: &[F64], log_n: usize) -> GroupClai
     GroupClaim { point, scales }
 }
 
-/// Open a zk stack (`commit_zk`) in the clear (`doc/zk-mode.md`, "The one-key opening"): the group claim, then one
-/// batching challenge whose powers take, in order, the ring-switched claims, the point claims, the OOD claim, the
-/// key vector's two claims and the group claim. `point_claims` and `ring` are on the zk stack's words. `key_words`
+/// Open a zk stack (`commit_zk`) in the clear (`doc/zk-mode.md`, "The stack's opening in zk mode"): the group claim,
+/// then one batching challenge whose powers take, in order, the ring-switched claims, the point claims, the OOD claim,
+/// the key vector's two claims and the group claim. `point_claims` and `ring` are on the zk stack's words. `key_words`
 /// gives, from the powers, the weight the batched claim puts on the key block's words: the key parts of the data
-/// claims' values and the two key claims (`verifier::zk::outer::opening_keys`). Level 0 runs on the weight written
-/// out.
+/// claims' values and the two key claims (`verifier::zk::outer::opening_keys`). Level 0 runs on the weight written out.
 pub fn open_zk(
     ps: &mut ProverState,
     committed: Committed,
@@ -247,7 +246,7 @@ pub fn open_zk(
     let check = |challenges: &[whir::FoldChallenges]| {
         !zk_checks::forced() && zk_checks::zk_opening_ok(challenges, kappa, &low_weight, &ood.low_point, &group)
     };
-    whir::open(ps, &config, level0, prover_data, false, Some(&check));
+    whir::open(ps, &config, level0, prover_data, Some(&check));
 }
 
 /// Open the committed stack at every point claim, then the OOD sample's, and every ring-switched claim, in one WHIR
@@ -306,7 +305,7 @@ pub fn open(
     let lane_vars = log_n - INITIAL_FOLDING_FACTOR;
     let (terms, a) = tracing::info_span!("Basis")
         .in_scope(|| basis::initial_basis(log_n, lane_vars, &point_claims, point_lambdas, ring.offset, &rings));
-    whir::open(ps, &config, LaneRounds::new(stack, terms, a), prover_data, false, None);
+    whir::open(ps, &config, LaneRounds::new(stack, terms, a), prover_data, None);
 }
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
-//! What a zk-mode level 0 reveals of the stack, as a linear model (`doc/zk-mode.md`, "What stage 1 hides").
+//! What a zk-mode level 0 reveals of the stack, as a linear model (`doc/zk-mode.md`, "What level 0 hides").
 //!
 //! Fix the challenges. Every value level 0 reveals is then a `K`-linear function of the committed words and the
 //! paddings. Split those into the data words and the random ones (the random lanes and the paddings): the revealed
 //! vector is `A_d d + A_r r`, `r` uniform, so its distribution depends on the data only through the class of `A_d d`
-//! modulo the image of `A_r`. When some claims' values are public (the key stack's), the simulator knows `P d` too,
+//! modulo the image of `A_r`. When the claims' values are public (the zk stack's), the simulator knows `P d` too,
 //! and the values hide the rest of the data exactly when `A_d d` lies in the image of `A_r` whenever `P d = 0`, that
 //! is when `rank [[A_r, A_d], [0, P]] = rank A_r + rank P`. The difference is the number of `K` words of the data the
 //! values reveal beyond the public claims: the leak.
@@ -358,8 +358,8 @@ fn uniform() -> Option<Vec<usize>> {
     Some(verifier::zk::UNIFORM_LANES.to_vec())
 }
 
-/// The zk stack's opening sends every level-0 message in the clear, its claims' values public (the data claims'
-/// moved onto the keys, `doc/zk-mode.md`, "The one-key opening"). With its uniform lanes and its group claim, the
+/// The zk stack's opening sends every level-0 message in the clear, its claims' values public (the data claims' moved
+/// onto the keys, `doc/zk-mode.md`, "The stack's opening in zk mode"). With its uniform lanes and its group claim, the
 /// tables, the folded lane (low and high), the group claim's value, the OOD answer, the opened rows and `padfold`,
 /// jointly, reveal nothing of the data and the keys past the claims' values, at every data lane count the layout
 /// admits.
@@ -382,9 +382,9 @@ fn the_zk_opening_reveals_nothing_past_its_claims() {
     }
 }
 
-/// Each part of the layout is needed: without the group claim, with it on lanes `0..4` only (the key commitment's),
-/// with the late lanes in one quad, with two late lanes, or with the group after the data as the two-commitment
-/// stack had it, the clear opening leaks.
+/// Each part of the layout is needed: without the group claim, with it on lanes `0..4` only (the two-commitment
+/// design's key commitment's), with the late lanes in one quad, with two late lanes, or with the group after the data
+/// as the two-commitment stack had it, the clear opening leaks.
 #[test]
 fn the_zk_opening_needs_each_part_of_its_layout() {
     let mut rng = StdRng::seed_from_u64(0xB17);
@@ -669,7 +669,7 @@ fn the_zk_opening_reveals_nothing_at_lane_mapped_layouts() {
     }
 }
 
-/// Lemma K'1's and K'2's base cases (`doc/zk-mode.md`, section 4.13), from which an induction on the degree gives
+/// Lemma K'1's and K'2's base cases (`doc/zk-mode.md`, section 3.7), from which an induction on the degree gives
 /// every size: the paddings' words below coefficient 2 on the 64 lanes fold onto all of the 15-word target (degree 7,
 /// the top coefficient in `K prod beta`), and the uniform lanes' words below coefficient 3 onto the 17-word one. Each
 /// is the non-vanishing of a fixed minor, whatever `kappa`; with only the group, or the group and one late lane, the

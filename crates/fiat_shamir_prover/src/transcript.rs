@@ -13,8 +13,9 @@ pub struct ProverState<F, S> {
     proof: Vec<u8>,
     /// The openings so far, in protocol order.
     openings: Vec<Vec<u8>>,
-    /// A zk-mode prover's one-time pads (`doc/zk-mode.md`, "The pads"): while `hiding`, the `next`-th scalar sent
-    /// travels as itself plus `keys[next]`, which is what the state absorbs. Empty for a plain proof.
+    /// A zk-mode prover's one-time pads (`doc/zk-mode.md`, "The hidden section and the pads"): while `hiding`, the
+    /// `next`-th scalar sent travels as itself plus `keys[next]`, which is what the state absorbs. Empty for a plain
+    /// proof.
     keys: Vec<[u64; 2]>,
     next: usize,
     hiding: bool,
@@ -48,7 +49,7 @@ impl<F: Scalar, S: Search> ProverState<F, S> {
         }
     }
 
-    /// The pads the hidden scalars take, in order (`doc/zk-mode.md`, "The pads").
+    /// The pads the hidden scalars take, in order (`doc/zk-mode.md`, "The hidden section and the pads").
     pub fn set_keys(&mut self, keys: Vec<F>) {
         self.keys = keys.into_iter().map(Scalar::to_limbs).collect();
     }
