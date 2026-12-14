@@ -53,6 +53,7 @@ mod statement;
 #[cfg(test)]
 mod tests;
 pub mod tree;
+pub mod zk_child;
 
 pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims};
 pub use error::AggregateError;
