@@ -30,6 +30,23 @@ pub(crate) fn zk_child(seed: u64, steps: usize) -> (Program, [u8; 32], [F192; 2]
     zk_proof(seed, steps, 4)
 }
 
+/// The small program's child shapes the guest's tests run on, by steps, at 1/16: 1024 steps make a zk stack of `2^20`
+/// words and a bus GKR of even depth (18: `verify_bus_gkr_zk`'s root-most layer of four children), 512 steps a stack
+/// of `2^19` and an odd depth (17: its root-most layer of two). `the_test_shapes_cover_both_bus_parities` checks it.
+///
+/// TODO(TzEL F192): these run on the small program only. Before a TzEL entry is admitted, run the acceptance,
+/// `rows_agree`, no-unconstrained-read and tamper tests on each of TzEL's shapes (`doc/zk-aggregation.md`).
+const STEPS: [usize; 2] = [1024, 512];
+
+/// The bus GKR's depth of a child of `child`'s shape: `log_2` of its push blocks' rows, rounded up, as the guest
+/// computes it (`g_bus_mu`).
+fn bus_depth(child: &ZkChild) -> usize {
+    let rows = std::array::from_fn(|t| child.table_rows[t] as usize);
+    let push = lean_vm_core::cpu::layout_of(child.kbc, child.log_memory, rows).push;
+    let total: usize = push.iter().map(|block| 1 << block.kappa).sum();
+    total.next_power_of_two().ilog2() as usize
+}
+
 /// The shapes that admit `children` alone.
 pub(crate) fn shapes(children: Vec<ZkChild>) -> ZkShapes {
     ZkShapes {
@@ -166,63 +183,130 @@ fn the_baked_lane_maps_are_the_native_zk_stacks() {
 /// The baked entry depends on nothing of the program but what its proofs announce and its bytecode's size: on a real
 /// proof of the small program, the native verifier lays out the entry's zk stack, and the program's own bytecode the
 /// entry's column offsets.
+///
+/// The front scalars the bake counts for the entry (a dry walk of its shape, asserted under `ZK_STREAM_CAP`) are
+/// those the real proof's verification reads.
 #[test]
 fn the_baked_entry_is_the_native_verifiers_stack() {
-    let (program, _, pi, proof) = zk_child(1, 1024);
-    let ok = shapes(vec![ZkChild::announced(&program, &pi, &proof).unwrap()]);
-    let child = check::entry_is_native(&program, &pi, &proof, &ok).expect("the entry is the native stack");
-    let other = ZkChild {
-        log_memory: child.log_memory + 1,
-        ..child
-    };
-    assert!(
-        check::entry_is_native(&program, &pi, &proof, &shapes(vec![other])).is_err(),
-        "another entry"
-    );
+    for steps in STEPS {
+        let (program, bytes, pi, proof) = zk_child(1, steps);
+        let ok = shapes(vec![ZkChild::announced(&program, &pi, &proof).unwrap()]);
+        let child = check::entry_is_native(&program, &pi, &proof, &ok).expect("the entry is the native stack");
+        let other = ZkChild {
+            log_memory: child.log_memory + 1,
+            ..child
+        };
+        assert!(
+            check::entry_is_native(&program, &pi, &proof, &shapes(vec![other])).is_err(),
+            "another entry"
+        );
+        let summary = verifier::verify_execution_zk(program.bytecode(), &bytes, &proof).unwrap();
+        assert_eq!(child.front_scalars(), summary.read.scalars.len(), "{steps} steps");
+    }
+}
+
+/// The two test shapes take both of `verify_bus_gkr_zk`'s branches, at two stack sizes.
+#[test]
+fn the_test_shapes_cover_both_bus_parities() {
+    let children: Vec<ZkChild> = STEPS
+        .iter()
+        .map(|&steps| {
+            let (program, _, pi, proof) = zk_child(1, steps);
+            ZkChild::announced(&program, &pi, &proof).unwrap()
+        })
+        .collect();
+    let depths: Vec<usize> = children.iter().map(bus_depth).collect();
+    let stacks: Vec<usize> = children.iter().map(|c| c.zk_stack().unwrap().0.stack_log).collect();
+    assert_eq!(depths, [18, 17]);
+    assert_eq!(stacks, [20, 19]);
 }
 
 /// The zk leaf's rows are the native verifier's, row for row: the guest's, read from the leaf's memory, against the
-/// guest-shaped model's and the record's, on the small program at 1/16 (TzEL's `zk_leaf_programs` runs the same on
-/// each of TzEL's programs).
+/// guest-shaped model's and the record's, on the small program at 1/16 in both test shapes ([`STEPS`]); TzEL's
+/// `zk_leaf_programs` runs the same on each of TzEL's programs.
 #[test]
 fn the_zk_leafs_rows_are_the_records() {
     StableProver::init();
-    let (program, _, pi, proof) = zk_child(1, 1024);
-    let ok = shapes(vec![ZkChild::announced(&program, &pi, &proof).unwrap()]);
-    let report = check::rows_agree::<StableProver>(&program, &pi, &proof, &ok).expect("the rows agree");
-    eprintln!("{report:?}");
-    assert!(report.rows > report.ring_rows);
+    for steps in STEPS {
+        let (program, _, pi, proof) = zk_child(1, steps);
+        let ok = shapes(vec![ZkChild::announced(&program, &pi, &proof).unwrap()]);
+        let report = check::rows_agree::<StableProver>(&program, &pi, &proof, &ok).expect("the rows agree");
+        eprintln!("{steps} steps: {report:?}");
+        assert!(report.rows > report.ring_rows);
+    }
 }
 
 /// The leaf verifies zk children of the small program with `verify_sub_zk`, and its cycles per child.
+/// In both test shapes ([`STEPS`]), with no unconstrained read ([`run`]).
 #[test]
 fn the_zk_leaf_verifies_zk_children() {
     StableProver::init();
-    let (program, _, pi1, p1) = zk_child(1, 1024);
-    let (_, _, pi2, p2) = zk_child(2, 1024);
-    let ok = shapes(vec![ZkChild::announced(&program, &pi1, &p1).unwrap()]);
-    assert_eq!(
-        ZkChild::announced(&program, &pi2, &p2).unwrap(),
-        ok.children[0],
-        "one shape, whatever the witness"
-    );
-    let one = run(&program, &[(pi1, p1.clone())], &ok, &ok, |_| ()).expect("the leaf accepts one child");
-    let two = run(&program, &[(pi1, p1), (pi2, p2)], &ok, &ok, |_| ()).expect("the leaf accepts two children");
-    eprintln!(
-        "zk children of a small program at 1/16: leaf of 1 {one} cycles, of 2 {two}, per child {}",
-        two - one
-    );
+    for steps in STEPS {
+        let (program, _, pi1, p1) = zk_child(1, steps);
+        let (_, _, pi2, p2) = zk_child(2, steps);
+        let ok = shapes(vec![ZkChild::announced(&program, &pi1, &p1).unwrap()]);
+        assert_eq!(
+            ZkChild::announced(&program, &pi2, &p2).unwrap(),
+            ok.children[0],
+            "one shape, whatever the witness"
+        );
+        let one = run(&program, &[(pi1, p1.clone())], &ok, &ok, |_| ()).expect("the leaf accepts one child");
+        let two = run(&program, &[(pi1, p1), (pi2, p2)], &ok, &ok, |_| ()).expect("the leaf accepts two children");
+        eprintln!(
+            "zk children of a small program of {steps} steps at 1/16: leaf of 1 {one} cycles, of 2 {two}, per child {}",
+            two - one
+        );
+    }
+}
+
+/// How a tamper test forges a cell: adds to it, or multiplies it (a count, `g^n`, by `g` or `g^-1`: off by one).
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+    Add(F192),
+    Mul(F192),
+}
+
+/// The streams whose cells, or which of their cells, are counts, `g^n` (`cells::count`): the entry, the aux pointer, the
+/// counts' groupings and chunks, the tables' logs, the opening's distinct positions, slots and repeats, the block
+/// groups' order. Adding one to a count leaves the exponent's range, which a range check refuses before anything
+/// reads it; a count off by one is the forgery a consistency check must catch.
+fn is_count(name: &str, at: usize) -> bool {
+    match name {
+        "zk_child_meta" => at < 2,
+        "zk_aux_groups" | "zk_fold_blocks" | "zk_phi_chunks" | "table_logs" | "zc_tau_max" | "merkle_distinct"
+        | "merkle_slots" | "merkle_repeats" | "block_group_order" => true,
+        _ => false,
+    }
+}
+
+/// The Merkle caps' cells no check reads, for level `e`'s `flags` (`merkle_cap_active`, honest), as
+/// `verify_merkle_cap` and the walk read them: a node is hashed iff it is the root or flagged; an unhashed node pins
+/// its children's flags to zero; a query pins its cap leaf's flag to one; a hashed node pins its children's digests.
+/// So a digest is free at node 0 and under an unhashed parent, and a flag at cells 0 and 1 (node 0's, and the root's,
+/// which is always hashed) and at a cap leaf no query reaches under a hashed parent. Each other cell, changed by one
+/// (a flag toggled: the field has characteristic 2), is refused.
+fn free_cap_cell(name: &str, flags: &[F192], at: usize) -> bool {
+    let leaves = flags.len() / 2;
+    let hashed = |node: usize| node == 1 || (node < leaves && flags[node] != F192::ZERO);
+    match name {
+        "merkle_caps" => {
+            let node = at / 2;
+            node == 0 || (node >= 2 && !hashed(node / 2))
+        }
+        "merkle_cap_active" => at < 2 || (at >= leaves && flags[at] == F192::ZERO && hashed(at / 2)),
+        _ => false,
+    }
 }
 
 /// The leaf refuses a wrong deferred value `v*`, a wrong entry, and every tampered hint the child's verification
-/// reads: each proof scalar (each of its three limbs), each linear part's seed, each hint of the shape, the ring switch's roots,
-/// the counts' groupings and the opening's Merkle witness. Every `STRIDE`-th cell of a long stream; the Merkle caps and
-/// their flags hold cells no path reads (`child::merkle_hints`), which may change freely.
-#[test]
-fn the_zk_leaf_refuses_tampered_hints() {
+/// reads: each proof scalar (each of its three limbs), each linear part's seed, each hint of the shape, the ring
+/// switch's roots, the counts' groupings and the opening's Merkle witness; each count also off by one either way
+/// ([`is_count`]). Every `STRIDE`-th cell of a long stream. The Merkle caps and their flags hold cells no check reads
+/// (`free_cap_cell`): the leaf must accept a tamper there, and refuse it everywhere else.
+fn refuses_tampered_hints(steps: usize) {
     const STRIDE: usize = 7;
     StableProver::init();
-    let (program, b1, pi1, p1) = zk_child(1, 1024);
+    let (program, b1, pi1, p1) = zk_child(1, steps);
     let ok = shapes(vec![ZkChild::announced(&program, &pi1, &p1).unwrap()]);
     let children = [(pi1, p1.clone())];
 
@@ -259,7 +343,9 @@ fn the_zk_leaf_refuses_tampered_hints() {
     let scalars = summary.read.scalars.len();
     let seeds: Vec<usize> = layout.hidden.iter().copied().chain(layout.aux.clone()).collect();
     let (_, honest) = leaf_witness_zk::<StableProver>(&program, [F192::ZERO; 2], &children, &ok).unwrap();
-    let mut cases: Vec<(String, usize, usize, F192)> = Vec::new();
+    let (g, g_inv) = (count(1), F192::from(primitives::field::F64::G.inv()));
+    assert_eq!(count(5) * g_inv, count(4));
+    let mut cases: Vec<(String, usize, usize, Tamper)> = Vec::new();
     for (name, entries) in &honest.0 {
         if name.starts_with("tree_") {
             continue;
@@ -274,10 +360,14 @@ fn the_zk_leaf_refuses_tampered_hints() {
             // A short stream whole, a long one every STRIDE-th cell.
             let stride = if cells.len() <= 64 { 1 } else { STRIDE };
             for &at in cells.iter().step_by(stride) {
-                cases.push((name.clone(), e, at, F192::ONE));
+                cases.push((name.clone(), e, at, Tamper::Add(F192::ONE)));
                 if name == "stream" {
-                    cases.push((name.clone(), e, at, F192::new(0, 1, 0)));
-                    cases.push((name.clone(), e, at, F192::new(0, 0, 1)));
+                    cases.push((name.clone(), e, at, Tamper::Add(F192::new(0, 1, 0))));
+                    cases.push((name.clone(), e, at, Tamper::Add(F192::new(0, 0, 1))));
+                }
+                if is_count(name, at) {
+                    cases.push((name.clone(), e, at, Tamper::Mul(g)));
+                    cases.push((name.clone(), e, at, Tamper::Mul(g_inv)));
                 }
             }
         }
@@ -294,9 +384,13 @@ fn the_zk_leaf_refuses_tampered_hints() {
                 let (cases, honest, accepts) = (&cases, &honest, &accepts);
                 scope.spawn(move || {
                     let mut out = Vec::new();
-                    for (name, e, at, delta) in cases.iter().skip(w).step_by(8) {
+                    for (name, e, at, tamper) in cases.iter().skip(w).step_by(8) {
                         let mut forged = Hints(honest.0.clone());
-                        forged.stream_mut(name)[*e][*at] += *delta;
+                        let cell = &mut forged.stream_mut(name)[*e][*at];
+                        match *tamper {
+                            Tamper::Add(delta) => *cell += delta,
+                            Tamper::Mul(factor) => *cell *= factor,
+                        }
                         out.push(accepts(&forged));
                     }
                     out
@@ -306,18 +400,44 @@ fn the_zk_leaf_refuses_tampered_hints() {
         let per_worker: Vec<Vec<bool>> = workers.into_iter().map(|w| w.join().unwrap()).collect();
         (0..cases.len()).map(|i| per_worker[i % 8][i / 8]).collect()
     });
-    let mut by_stream: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for ((name, ..), accepted) in cases.iter().zip(&accepted) {
-        let (n, ok) = by_stream.entry(name).or_default();
+    let honest_flags = |e: usize| &honest.0.iter().find(|(n, _)| n == "merkle_cap_active").unwrap().1[e];
+    let mut by_stream: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    let mut wrong = Vec::new();
+    for ((name, e, at, tamper), &accepted) in cases.iter().zip(&accepted) {
+        let cap = ["merkle_caps", "merkle_cap_active"].contains(&name.as_str());
+        let free = cap && matches!(tamper, Tamper::Add(_)) && free_cap_cell(name, honest_flags(*e), *at);
+        let (n, n_accepted, n_free) = by_stream.entry(name).or_default();
         *n += 1;
-        *ok += usize::from(*accepted);
+        *n_accepted += usize::from(accepted);
+        *n_free += usize::from(free);
+        if accepted != free {
+            wrong.push(format!(
+                "{name}[{e}][{at}] {tamper:?}: accepted {accepted}, free {free}"
+            ));
+        }
     }
-    eprintln!("tampered cells by stream (tried, accepted): {by_stream:?}");
-    for (name, (tried, accepted)) in &by_stream {
-        let free = ["merkle_caps", "merkle_cap_active"].contains(name);
-        assert!(free || *accepted == 0, "{name}: {accepted} of {tried} tampers accepted");
-        assert!(*accepted < *tried, "{name}: every tamper accepted");
-    }
+    eprintln!("{steps} steps: tampered cells by stream (tried, accepted, free): {by_stream:?}");
+    assert!(
+        by_stream.contains_key("merkle_caps") && by_stream.contains_key("merkle_distinct"),
+        "the opening's witness is tampered"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} tampers accepted where a check reads the cell, or refused where none does:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_zk_leaf_refuses_tampered_hints() {
+    refuses_tampered_hints(STEPS[0]);
+}
+
+/// [`refuses_tampered_hints`] in the other test shape: an odd bus depth, a smaller stack.
+#[test]
+fn the_zk_leaf_refuses_tampered_hints_at_an_odd_bus_depth() {
+    refuses_tampered_hints(STEPS[1]);
 }
 
 /// A plain proof, and a zk proof at a rate no entry has, are refused.
@@ -373,7 +493,10 @@ fn the_zk_leaf_refuses_a_plain_proof_and_another_rate() {
 ///   ring map's first challenge from `verify_keccak`, three public-input lines.
 ///
 /// Unchanged: `level0_leaf`, `level_rate`, `gkr_children`, `gkr_product_check`.
-const MIRRORED: [(&str, &str, &str); 23] = [
+///
+/// Added after the port: `keccak_claims_zk` (`keccak_claims` over pairs: the same challenges, weights and quarters,
+/// each sum kept as a `c` and an `l`).
+const MIRRORED: [(&str, &str, &str); 24] = [
     ("level0_leaf_zk", "level0_leaf", "37cfbdfc1deb5c90"),
     ("level0_row_zk", "level0_row", "ef97e637bbd8996e"),
     ("level0_rows_zk", "level0_rows", "0db9e1acd182837b"),
@@ -397,6 +520,7 @@ const MIRRORED: [(&str, &str, &str); 23] = [
     ("keccak_plain_rounds_zk", "keccak_plain_rounds", "b55069a37f788624"),
     ("verify_keccak_zk", "verify_keccak", "87594d4083a1cac5"),
     ("verify_sub_zk", "verify_sub", "0c0c64b9299f1a19"),
+    ("keccak_claims_zk", "keccak_claims", "49650200ab706582"),
 ];
 
 /// A top-level function's source in a zkDSL file: from `def name(` to the next top-level definition.
@@ -428,6 +552,108 @@ fn the_mirrored_upstream_functions_are_unchanged() {
     assert!(
         changed.is_empty(),
         "upstream changed the functions these mirror; re-check each mirror, then pin:\n{}",
+        changed.join(",\n")
+    );
+}
+
+/// The native zk-mode verifier's sources: `verify_sub_zk`'s real reference, which `zk_child.py` follows step for step
+/// (`doc/zk-aggregation.md`), and the rows of which the outer Spartan proves.
+const NATIVE_SOURCES: [(&str, &str); 5] = [
+    (
+        "zk/outer.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../verifier/src/zk/outer.rs")),
+    ),
+    (
+        "zk/spartan.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../verifier/src/zk/spartan.rs")),
+    ),
+    (
+        "zk/mod.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../verifier/src/zk/mod.rs")),
+    ),
+    (
+        "lib.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../verifier/src/lib.rs")),
+    ),
+    (
+        "whir.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../verifier/src/whir.rs")),
+    ),
+];
+
+/// The native verifier's functions and constants `zk_child.py` follows, each with the hash of its source when the
+/// guest was last checked against it, as [`MIRRORED`] pins upstream's guest functions. A change to one fails
+/// `the_native_zk_reference_is_unchanged`, naming it: re-check the guest's part that follows it (and the baked tables,
+/// `zk_child::tables`), then update the hash.
+///
+/// `walk_core` and `verify_whir` are pinned whole: their zk branches (the counts and the zk stack, the hidden
+/// section; level 0's salt and padfold) are spread through them.
+const NATIVE_REFERENCE: [(&str, &str, &str); 13] = [
+    ("zk/outer.rs", "verify_with", "a132fd5fd1e3e0d7"),
+    ("zk/outer.rs", "verify_keys", "24b77db0eccfa35b"),
+    ("zk/outer.rs", "opening_keys", "87de5cddeedaa4b3"),
+    ("zk/outer.rs", "entry_weight", "c407415ee9e0df59"),
+    ("zk/outer.rs", "read_counts", "e27d47c3cffb0da3"),
+    ("zk/spartan.rs", "verify", "6e7156c8ebb778a7"),
+    ("zk/mod.rs", "SALT_WORDS", "670cac585f2a8839"),
+    ("lib.rs", "verify_zk_opening", "d4ff889cbe4b6f78"),
+    ("lib.rs", "walk_core", "6fac62b659cd2fc3"),
+    ("whir.rs", "verify_whir", "514e7c2cd3a32013"),
+    ("whir.rs", "zk_padding_factor", "bb8c612d55e0ca10"),
+    ("whir.rs", "ZK_PADDING_EXTRA", "5cadab30b9b94727"),
+    ("whir.rs", "derive_zk_config", "ec51cd289c2df3fc"),
+];
+
+/// A Rust item's source: a constant's line, or a function's text from its `fn` line to the brace that closes it, at
+/// the indentation the `fn` line has. Exactly one item of that name in the file.
+fn rust_item_source<'a>(source: &'a str, file: &str, name: &str) -> &'a str {
+    let lines: Vec<(usize, &str)> = source
+        .split_inclusive('\n')
+        .scan(0, |at, line| {
+            let start = *at;
+            *at += line.len();
+            Some((start, line))
+        })
+        .collect();
+    let is_item = |line: &str| {
+        let words: Vec<&str> = line.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        words
+            .windows(2)
+            .any(|w| (w[0] == "fn" || w[0] == "const") && w[1] == name)
+            && !line.trim_start().starts_with("//")
+    };
+    let found: Vec<usize> = (0..lines.len()).filter(|&i| is_item(lines[i].1)).collect();
+    let [first] = found[..] else {
+        panic!("{file}: {} items named {name}", found.len());
+    };
+    let (start, line) = lines[first];
+    if line.contains(" const ") || line.trim_start().starts_with("const ") {
+        return &source[start..start + line.len()];
+    }
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let close = format!("{indent}}}\n");
+    let end = lines[first..]
+        .iter()
+        .find(|(_, l)| *l == close)
+        .unwrap_or_else(|| panic!("{file}: {name} does not close"));
+    &source[start..end.0 + end.1.len()]
+}
+
+/// No part of the native zk-mode verifier `zk_child.py` follows has changed since the guest was checked against it.
+#[test]
+fn the_native_zk_reference_is_unchanged() {
+    let mut changed = Vec::new();
+    for (file, name, pinned) in NATIVE_REFERENCE {
+        let source = NATIVE_SOURCES.iter().find(|(f, _)| *f == file).unwrap().1;
+        let hash = keccak256::hash(rust_item_source(source, file, name).as_bytes());
+        let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+        if hash != pinned {
+            changed.push(format!("(\"{file}\", \"{name}\", \"{hash}\")"));
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "the native zk-mode verifier changed where zk_child.py follows it; re-check the guest against each, then pin:\n{}",
         changed.join(",\n")
     );
 }
