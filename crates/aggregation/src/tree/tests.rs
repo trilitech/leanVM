@@ -6,7 +6,7 @@ use zkdsl_compiler::compile;
 
 /// The test programs' source: publishes `(x_0 x_1, x_2 + x_3)` of four private words, after `STEPS` steps of field
 /// arithmetic.
-const SOURCE: &str = r#"
+pub(crate) const SOURCE: &str = r#"
 from snark_lib import *
 
 def main():
@@ -115,12 +115,14 @@ fn a_tree_of_foreign_children_aggregates() {
     forged.foreign.value += F192::ONE;
     assert!(prove_node::<StableProver>(&program, &[leaves[0].clone(), forged], 2).is_err());
     let (guests, iv) = (guests, iv_of(&program));
-    let (node, mut hints) = node_witness::<StableProver>(guests, iv, &program, &leaves[..2]).expect("a node");
+    let (node, mut hints) =
+        node_witness::<StableProver>(guests, iv, program.stacked_bytecode(), &leaves[..2]).expect("a node");
     *hints.entry_mut("tree_child_f", 1).last_mut().unwrap() += F192::ONE;
     assert!(prove::<StableProver>(&guests.node, hints, node.statement(guests, iv), 2).is_err());
     // The guest refuses a node of one child, which the host does not build.
-    assert!(node_witness::<StableProver>(guests, iv, &program, &leaves[..1]).is_err());
-    let (node, hints) = node_witness_of_any::<StableProver>(guests, iv, &program, &leaves[..1]).expect("a witness");
+    assert!(node_witness::<StableProver>(guests, iv, program.stacked_bytecode(), &leaves[..1]).is_err());
+    let (node, hints) =
+        node_witness_of_any::<StableProver>(guests, iv, program.stacked_bytecode(), &leaves[..1]).expect("a witness");
     assert!(
         execute(&guests.node, &hints.0, node.statement(guests, iv)).is_err(),
         "a node of one child"
@@ -146,7 +148,8 @@ fn a_root_with_a_wrong_deferred_value_is_refused() {
         leaves.push(leaf);
     }
     let node = |forge: bool| {
-        let (mut node, mut hints) = node_witness::<StableProver>(guests, iv, &program, &leaves).expect("a node");
+        let (mut node, mut hints) =
+            node_witness::<StableProver>(guests, iv, program.stacked_bytecode(), &leaves).expect("a node");
         if forge {
             hints.entry_mut("tree_i_zero", 0)[0] += F192::ONE;
             node.bytecodes.as_mut().unwrap()[1].value += F192::ONE;

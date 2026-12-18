@@ -20,8 +20,9 @@ pub fn zk_guests(kbc: usize, shapes: &ZkShapes) -> &'static Guests {
         let leaf_main = LEAF_MAIN.replace("verify_sub(pi[0]", "verify_sub_zk(pi[0]");
         assert_ne!(leaf_main, LEAF_MAIN, "the leaf verifies its children with verify_sub");
         let main = [BATCH_SOURCE, "\n\n", &leaf_main].concat();
-        let extra = tree_replacements(kbc, kbc + verifier::layout::BUS_BITS);
-        Box::leak(Box::new(Guests::new(kbc, |min_log_size| {
+        let foreign_vars = kbc + verifier::layout::BUS_BITS;
+        let extra = tree_replacements(kbc, foreign_vars);
+        Box::leak(Box::new(Guests::new(foreign_vars, |min_log_size| {
             compile_zk_guest(&main, kbc, shapes, extra.clone(), min_log_size)
         })))
     })
@@ -81,7 +82,7 @@ pub fn prove_node_zk<P: Prover>(
     prove_node_in::<P>(
         zk_guests(kbc_of(program), shapes),
         zk_iv(program),
-        program,
+        program.stacked_bytecode(),
         children,
         log_inv_rate,
     )

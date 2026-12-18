@@ -15,6 +15,7 @@
 //! every transaction from zero, whatever the tree's shape.
 
 mod batch;
+pub mod mixed;
 mod zk;
 pub(crate) use zk::{leaf_witness_zk, zk_iv};
 pub use zk::{prove_leaf_zk, prove_node_zk, zk_guests, zk_leaf_cycles};
@@ -111,16 +112,17 @@ pub fn guests(kbc: usize) -> &'static Guests {
     static GUESTS: OnceLock<Mutex<HashMap<usize, &'static Guests>>> = OnceLock::new();
     let mut guests = GUESTS.get_or_init(Default::default).lock().unwrap();
     guests.entry(kbc).or_insert_with(|| {
-        Box::leak(Box::new(Guests::new(kbc, |min_log_size| {
-            compile_tree(LEAF_MAIN, kbc, kbc + verifier::layout::BUS_BITS, min_log_size)
+        let foreign_vars = kbc + verifier::layout::BUS_BITS;
+        Box::leak(Box::new(Guests::new(foreign_vars, |min_log_size| {
+            compile_tree(LEAF_MAIN, kbc, foreign_vars, min_log_size)
         })))
     })
 }
 
 impl Guests {
-    /// The tree over leaves `leaf(min_log_size)` of children of `2^kbc`-instruction programs.
-    fn new(kbc: usize, leaf: impl Fn(usize) -> CompiledProgram) -> Self {
-        let foreign_vars = kbc + verifier::layout::BUS_BITS;
+    /// The tree over leaves `leaf(min_log_size)` whose foreign claim has `foreign_vars` variables: the stacked
+    /// bytecode's of one program, or a mixed tree's table polynomial's ([`mixed`]).
+    fn new(foreign_vars: usize, leaf: impl Fn(usize) -> CompiledProgram) -> Self {
         // The node verifies children of its own size: a fixed point, from the leaf's size up. The leaf is then padded
         // to the same size, which changes nothing in it but its halt pc.
         let mut log_size = log_len(&leaf(0));
@@ -237,7 +239,23 @@ impl TreeProof {
     /// with its value hinted outright. So any path that accepts a node, root or not, without evaluating all three
     /// claims accepts forged ones (`tree::tests::a_root_with_a_wrong_deferred_value_is_refused`).
     fn verify_in(&self, guests: &Guests, iv: [F192; 2], program: &Program, public_inputs: &[[F192; 2]]) -> bool {
-        if self.h_in != [F192::ZERO; 2] || chain(self.h_in, public_inputs) != self.h_out {
+        self.verify_root(guests, iv, chain([F192::ZERO; 2], public_inputs), |claim| {
+            holds(program, claim)
+        })
+    }
+
+    /// Whether this is a root whose chain runs from zero to `h_out`, whose proof verifies on its statement under the
+    /// foreign IV `iv` (a program's, or a mixed tree's table digest) in the tree `guests`, and whose three deferred
+    /// claims hold: the foreign one by `foreign`, the leaf's and the node's on their bytecodes. The invariant of
+    /// [`Self::verify_in`] is this function's: it evaluates every claim, last.
+    fn verify_root(
+        &self,
+        guests: &Guests,
+        iv: [F192; 2],
+        h_out: [F192; 2],
+        foreign: impl FnOnce(&Claim) -> bool,
+    ) -> bool {
+        if self.h_in != [F192::ZERO; 2] || self.h_out != h_out {
             return false;
         }
         let statement = self.statement(guests, iv);
@@ -249,19 +267,21 @@ impl TreeProof {
             return false;
         }
         // Last, one pass over each bytecode, at points the sender chose.
-        let holds = |program: &Program, claim: &Claim| {
-            let point: Vec<_> = claim.point.iter().map(to_scalar).collect();
-            program
-                .bytecode()
-                .evaluate(&point)
-                .is_ok_and(|value| from_scalar(value) == claim.value)
-        };
-        holds(program, &self.foreign)
+        foreign(&self.foreign)
             && self
                 .bytecodes
                 .as_ref()
                 .is_none_or(|[leaf, node]| holds(&guests.leaf, leaf) && holds(&guests.node, node))
     }
+}
+
+/// Whether `claim` holds on `program`'s stacked bytecode: its value is the bytecode's multilinear at its point.
+fn holds(program: &Program, claim: &Claim) -> bool {
+    let point: Vec<_> = claim.point.iter().map(to_scalar).collect();
+    program
+        .bytecode()
+        .evaluate(&point)
+        .is_ok_and(|value| from_scalar(value) == claim.value)
 }
 
 /// Each child's replay, one per worker, under `bytecode`.
@@ -402,18 +422,25 @@ pub fn prove_node<P: Prover>(
     children: &[TreeProof],
     log_inv_rate: usize,
 ) -> Result<(TreeProof, Stats), AggregateError> {
-    prove_node_in::<P>(guests(kbc_of(program)), iv_of(program), program, children, log_inv_rate)
+    prove_node_in::<P>(
+        guests(kbc_of(program)),
+        iv_of(program),
+        program.stacked_bytecode(),
+        children,
+        log_inv_rate,
+    )
 }
 
-/// [`prove_node`] in the tree `guests`, the program's proofs under the IV `iv`.
+/// [`prove_node`] in the tree `guests`, under the foreign IV `iv`, the foreign claims on `foreign` (a stacked
+/// bytecode, or a mixed tree's table polynomial).
 fn prove_node_in<P: Prover>(
     guests: &Guests,
     iv: [F192; 2],
-    program: &Program,
+    foreign: &[u64],
     children: &[TreeProof],
     log_inv_rate: usize,
 ) -> Result<(TreeProof, Stats), AggregateError> {
-    let (mut node, hints) = node_witness::<P>(guests, iv, program, children)?;
+    let (mut node, hints) = node_witness::<P>(guests, iv, foreign, children)?;
     let (proof, stats) = prove::<P>(&guests.node, hints, node.statement(guests, iv), log_inv_rate)?;
     node.proof = proof;
     Ok((node, stats))
@@ -423,13 +450,13 @@ fn prove_node_in<P: Prover>(
 fn node_witness<P: Prover>(
     guests: &Guests,
     iv: [F192; 2],
-    program: &Program,
+    foreign: &[u64],
     children: &[TreeProof],
 ) -> Result<(TreeProof, Hints), AggregateError> {
     if children.len() < 2 || children.len() > super::MAX_RECURSIONS {
         return Err(AggregateError::InvalidInput("2 to MAX_RECURSIONS children"));
     }
-    node_witness_of_any::<P>(guests, iv, program, children)
+    node_witness_of_any::<P>(guests, iv, foreign, children)
 }
 
 /// [`node_witness`] over any number of children, for a test to show the guest refuses a count the host does not
@@ -437,7 +464,7 @@ fn node_witness<P: Prover>(
 fn node_witness_of_any<P: Prover>(
     guests: &Guests,
     iv: [F192; 2],
-    program: &Program,
+    foreign: &[u64],
     children: &[TreeProof],
 ) -> Result<(TreeProof, Hints), AggregateError> {
     let leaves = children[0].is_leaf();
@@ -450,7 +477,7 @@ fn node_witness_of_any<P: Prover>(
         return Err(AggregateError::InvalidInput("children whose chains join end to end"));
     }
     let (foreign_table, leaf_table, node_table) = (
-        Table::new(program.stacked_bytecode()),
+        Table::new(foreign),
         Table::new(guests.leaf.stacked_bytecode()),
         Table::new(guests.node.stacked_bytecode()),
     );
