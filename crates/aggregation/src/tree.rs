@@ -174,7 +174,14 @@ fn statement_hash<'a>(
     hash_to_scalars(&keccak256::hash(&preimage))
 }
 
-/// The chain over `public_inputs` from `h`: each link `H(h | pi)`.
+/// Whether `pi` is two cells as the hash takes them, each its top limb zero (`cells::cell_bytes`). A member's public
+/// input is hashed into its leaf's chain, so a verifier refuses one that is not, rather than hash it.
+fn is_cell_pair(pi: &[F192; 2]) -> bool {
+    pi.iter().all(|cell| cell.c2 == 0)
+}
+
+/// The chain over `public_inputs` from `h`: each link `H(h | pi)`. Panics on a public input whose cell has a non-zero
+/// top limb, which no hashed cell has ([`TreeProof::verify`] refuses one instead).
 pub fn chain(mut h: [F192; 2], public_inputs: &[[F192; 2]]) -> [F192; 2] {
     for pi in public_inputs {
         h = cell_hash(h.into_iter().chain(*pi));
@@ -224,7 +231,7 @@ impl TreeProof {
 
     /// Whether this proves that each of `public_inputs`, in order, has a valid plain proof of `program`: the chain
     /// over them runs from zero to `h_out`, the proof verifies on the statement, and each claim is its bytecode's
-    /// value at its point.
+    /// value at its point. Refuses a public input whose cell has a non-zero top limb, which no chain hashes.
     pub fn verify(&self, program: &Program, public_inputs: &[[F192; 2]]) -> bool {
         self.verify_in(guests(kbc_of(program)), iv_of(program), program, public_inputs)
     }
@@ -239,6 +246,9 @@ impl TreeProof {
     /// with its value hinted outright. So any path that accepts a node, root or not, without evaluating all three
     /// claims accepts forged ones (`tree::tests::a_root_with_a_wrong_deferred_value_is_refused`).
     fn verify_in(&self, guests: &Guests, iv: [F192; 2], program: &Program, public_inputs: &[[F192; 2]]) -> bool {
+        if !public_inputs.iter().all(is_cell_pair) {
+            return false;
+        }
         self.verify_root(guests, iv, chain([F192::ZERO; 2], public_inputs), |claim| {
             holds(program, claim)
         })
