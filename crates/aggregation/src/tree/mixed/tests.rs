@@ -60,6 +60,63 @@ fn run_forged(
     Ok(execution.cycles)
 }
 
+/// Where the mixed leaf's one line containing `check` is, as a run refused there names it: `main (line n)`, `n` its
+/// line in the guest's whole source.
+fn leaf_check(check: &str) -> String {
+    let source = crate::zk_child::zk_guest_source(&mixed_leaf_source(MIXED_LEAF_MAIN));
+    let lines: Vec<usize> = (source.lines().enumerate())
+        .filter(|(_, line)| line.contains(check))
+        .map(|(i, _)| i + 1)
+        .collect();
+    assert_eq!(lines.len(), 1, "one line of the leaf is `{check}`");
+    format!("main (line {})", lines[0])
+}
+
+/// The leaf's boolean check is what makes a slot's bits name one slot. Bits `(1, g^-2, 1 / (g^2 + 1), 0)` for a
+/// child of slot 1 give `s = g * g^-2 * g^2 * 1 = g`, so the IV read is slot 1's, and weigh `P`'s slots by
+/// `eq(b, 1) = 1`, by zero the used slots 0 and 2, and by nonzero only unused slots 3, 5 and 7, so the claim
+/// `P(b, x) = v*` holds too. The leaf refuses them at its boolean check; a mutant leaf without that check, on the same
+/// witness, accepts them: no other check of the leaf stands in for it. With bits chosen after the child's `x`, this
+/// freedom is what would let a prover aim the IV read at a cell it controls and satisfy the claim for a foreign
+/// program.
+fn the_boolean_check_is_what_refuses_a_non_boolean_slot(
+    table: &ProgramTable,
+    child: &MixedChild,
+    shapes: &ZkShapes,
+    boolean: &str,
+) {
+    assert_eq!(child.0, 1, "a child of slot 1");
+    let g = F192::new(2, 0, 0);
+    let g2 = g * g;
+    let forged = vec![F192::ONE, g2.inv(), (g2 + F192::ONE).inv(), F192::ZERO];
+    // The guest's `s`, from the bits: `prod_k (b_k g^(2^k) + 1 + b_k)`.
+    let s: F192 = (0..MIXED_PROG_BITS)
+        .map(|k| forged[k] * (0..1 << k).map(|_| g).product::<F192>() + F192::ONE + forged[k])
+        .product();
+    assert_eq!(s, g, "the bits aim the read at slot 1");
+    assert!(forged.iter().any(|&b| b * b != b), "a bit is not boolean");
+    let run = |leaf: &Program| {
+        let (witness, hints) =
+            leaf_witness_mixed_bits(table, [F192::ZERO; 2], std::slice::from_ref(child), shapes, |_| {
+                forged.clone()
+            })
+            .expect("the forged witness");
+        execute(leaf, &hints.0, witness.statement(table.guests(shapes), table.digest)).map_err(|e| e.to_string())
+    };
+    let guests = table.guests(shapes);
+    let refused = run(&guests.leaf).err().expect("the leaf refuses the bits");
+    assert!(
+        refused.contains(boolean),
+        "refused at the boolean check, not at {refused}"
+    );
+    let check = "assert b * b == b";
+    assert_eq!(MIXED_LEAF_MAIN.matches(check).count(), 1);
+    let mutant = MIXED_LEAF_MAIN.replace(check, "# a mutant: no boolean check");
+    let mutant = Program::from(compile_mixed_leaf(&mutant, table.kbc, shapes, guests.log_size));
+    let accepted = run(&mutant).expect("the mutant leaf accepts the bits");
+    assert!(accepted.unconstrained_reads.is_empty());
+}
+
 /// The table refuses no program, programs of two sizes and a program twice.
 #[test]
 fn a_table_is_of_distinct_programs_of_one_size() {
@@ -84,12 +141,51 @@ fn a_table_is_of_distinct_programs_of_one_size() {
     assert!(ProgramTable::new(&[&a, &big]).is_err(), "two sizes");
 }
 
+/// `ProgramTable::holds` against a plain evaluation of `P`, folded LSB-first from its values on the hypercube, at
+/// random points (the program coordinates not boolean), on tables of one to three programs: it holds on the plain
+/// value and on no other, and refuses a point of the wrong length.
+#[test]
+fn holds_is_the_table_polynomial_at_the_point() {
+    use rand::{Rng, SeedableRng};
+    let programs = [1024, 512, 768].map(crate::tree::tests::test_program);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    for n in 1..=programs.len() {
+        let refs: Vec<&Program> = programs[..n].iter().collect();
+        let table = ProgramTable::new(&refs).unwrap();
+        let n_vars = table.words.len().trailing_zeros() as usize;
+        assert_eq!(n_vars, mixed_foreign_vars(table.kbc));
+        for _ in 0..3 {
+            let point: Vec<F192> = (0..n_vars)
+                .map(|_| F192::new(rng.random(), rng.random(), rng.random()))
+                .collect();
+            let mut values: Vec<F192> = table.words.iter().map(|&w| F192::new(w, 0, 0)).collect();
+            for &r in &point {
+                values = values.chunks(2).map(|v| v[0] * (F192::ONE + r) + v[1] * r).collect();
+            }
+            let value = values[0];
+            assert!(table.holds(&Claim {
+                point: point.clone(),
+                value
+            }));
+            assert!(!table.holds(&Claim {
+                point: point.clone(),
+                value: value + F192::ONE
+            }));
+            assert!(!table.holds(&Claim {
+                point: point[1..].to_vec(),
+                value
+            }));
+        }
+    }
+}
+
 /// A mixed tree of seven zk transactions of three programs, interleaved: leaves `[A, B, C]`, `[B, A]`, `[C]` and
 /// `[A]`, two nodes over leaves and a root over nodes. Each verifies over its members; none on another order (across
 /// programs), a member relabelled to another program, another table, a foreign claim on fewer or more variables, or a
 /// wrong deferred value, nor with any one program's bytecode evaluated as another's. The guests refuse a child under
-/// an unused slot or a non-boolean slot bit, a child under another program's slot, and a node joining a leaf of
-/// another table.
+/// an unused slot or a non-boolean slot bit, each at the check that refuses it (the boolean check shown to matter on a
+/// mutant leaf without it), a child under another program's slot, and a node of one table over leaves of another; the
+/// host refuses a node over leaves of two tables whose chains join, at its replay of the other table's leaf.
 #[test]
 fn a_mixed_tree_aggregates() {
     TieredProver::init();
@@ -167,6 +263,20 @@ fn a_mixed_tree_aggregates() {
     let mut other = members.clone();
     other[3].1[0] += F192::ONE;
     assert!(!root.verify_mixed(&table, &other, &ok), "another public input");
+    // A public input cell with a non-zero top limb, which no chain hashes: refused, not a panic, by the mixed and the
+    // one-program verifications (`verify_zk` and `verify` share `verify_in`), and by the host in a leaf.
+    let mut other = members.clone();
+    other[3].1[1] = F192::new(other[3].1[1].c0, other[3].1[1].c1, 1);
+    assert_eq!(table.chain([F192::ZERO; 2], &other), None);
+    assert!(!root.verify_mixed(&table, &other, &ok), "a top limb");
+    let public_inputs: Vec<[F192; 2]> = other.iter().map(|&(_, pi)| pi).collect();
+    assert!(!root.verify_zk(&programs[0], &public_inputs, &ok), "a top limb");
+    let mut child = tx(1, 0);
+    child.1 = other[3].1;
+    assert!(matches!(
+        prove_leaf_mixed(&table, [F192::ZERO; 2], &[child], 1, &ok),
+        Err(AggregateError::InvalidInput(_))
+    ));
 
     // Another table: the programs in another order, one dropped, one added (D, of A's size and shape).
     let (d, _) = program_d(&[]);
@@ -222,9 +332,8 @@ fn a_mixed_tree_aggregates() {
     }
     assert!(table.holds(&root.foreign));
 
-    // The host refuses a slot the table does not fill and a node joining a leaf of another table; the guest refuses
-    // a child under an unused slot, a non-boolean bit, a child under another program's slot, and a node over a leaf
-    // of another table.
+    // The host refuses a slot the table does not fill; the guest refuses a child under an unused slot, a non-boolean
+    // bit, a child under another program's slot, and a node over a leaf of another table.
     assert!(
         prove_leaf_mixed(
             &table,
@@ -238,21 +347,40 @@ fn a_mixed_tree_aggregates() {
     let one = [tx(1, 0)];
     assert!(run_forged(&table, table.digest, &one, &ok, |_| ()).is_ok());
     let bit = |slot: usize, k: usize| -> F192 { if slot >> k & 1 == 1 { F192::ONE } else { F192::ZERO } };
+    // Each refusal at the check that makes it: an unused slot at the zero-IV check, another program's slot in the
+    // child's verification, past the leaf's own checks, and a non-boolean bit at the boolean check.
+    let (boolean, zero_iv) = (leaf_check("assert b * b == b"), leaf_check("assert iv_0 != 0"));
     for slot in [0, 2, 3, MIXED_PROGRAMS - 1] {
         let refused = run_forged(&table, table.digest, &one, &ok, |h| {
             let entry = h.entry_mut("tree_mixed_child", 0);
             for k in 0..MIXED_PROG_BITS {
                 entry[2 + k] = bit(slot, k);
             }
-        });
-        assert!(refused.is_err(), "a child of program 1 under slot {slot}");
+        })
+        .expect_err("a child of program 1 under another slot");
+        if slot < programs.len() {
+            assert!(
+                !refused.contains(&boolean) && !refused.contains(&zero_iv),
+                "a child of program 1 under slot {slot}, refused at {refused}"
+            );
+        } else {
+            assert!(
+                refused.contains(&zero_iv),
+                "a child of program 1 under unused slot {slot}, refused at {refused}"
+            );
+        }
     }
     for k in 0..MIXED_PROG_BITS {
         let refused = run_forged(&table, table.digest, &one, &ok, |h| {
             h.entry_mut("tree_mixed_child", 0)[2 + k] += F192::new(2, 0, 0);
-        });
-        assert!(refused.is_err(), "a non-boolean bit {k}");
+        })
+        .expect_err("a non-boolean bit");
+        assert!(
+            refused.contains(&boolean),
+            "a non-boolean bit {k}, refused at {refused}"
+        );
     }
+    the_boolean_check_is_what_refuses_a_non_boolean_slot(&table, &tx(1, 0), &ok, &boolean);
     // A table with an unused slot filled: the guest hashes the table it is given, which is then not the statement's.
     let refused = run_forged(&table, table.digest, &one, &ok, |h| {
         h.entry_mut("tree_programs", 0)[2 * 3] = F192::ONE;
@@ -297,16 +425,33 @@ fn a_mixed_tree_aggregates() {
         });
         assert!(refused.is_err(), "D's child as slot {slot} of T");
     }
-    // A node over a leaf of T and one of T': the host refuses it under either table; the guest refuses a node of T'
-    // whose witness names T's digest, which rebuilds its children's statements under T.
-    let mut h = wide_leaf.h_out;
-    let mut wide_leaves = vec![wide_leaf];
-    let (leaf, _) = prove_leaf_mixed(&wide, h, &[tx(1, 0)], 1, &ok).expect("a leaf of T'");
-    h = leaf.h_out;
-    wide_leaves.push(leaf);
-    let _ = h;
-    assert!(prove_node_mixed(&table, &[leaves[0].clone(), wide_leaves[1].clone()], 1, &ok).is_err());
-    assert!(prove_node_mixed(&wide, &[leaves[0].clone(), wide_leaves[1].clone()], 1, &ok).is_err());
+    // A node over a leaf of T and one of T' whose chains join: the host refuses it under either table, past the chain
+    // check, at the replay. It rebuilds each child's statement under the node's table and replays the child's proof
+    // on it (`replay_unchecked`), and the other table's leaf's proof does not replay on a statement of the wrong table:
+    // the replay of T''s leaf fails under T's digest and succeeds under its own. The replay is not a verification;
+    // the guest's check is that it rebuilds each child's statement under its own table, shown next.
+    let (joined, _) = prove_leaf_mixed(&wide, leaves[0].h_out, &[tx(1, 0)], 1, &ok).expect("a leaf of T'");
+    assert_eq!(leaves[0].h_out, joined.h_in, "the chains join");
+    let pair = [leaves[0].clone(), joined.clone()];
+    for under in [&table, &wide] {
+        assert_eq!(
+            prove_node_mixed(under, &pair, 1, &ok).err(),
+            Some(AggregateError::InvalidChild),
+            "a node over leaves of T and T'"
+        );
+    }
+    let replays = |digest: [F192; 2]| {
+        let statement = joined.statement(guests, digest);
+        replay(&guests.leaf, &[(statement, joined.proof.as_slice())]).is_ok()
+    };
+    assert!(
+        replays(wide.digest) && !replays(table.digest),
+        "T''s leaf replays under T' alone"
+    );
+    // Two leaves of T', and the guest refuses a node of T' whose witness names T's digest, which rebuilds its
+    // children's statements under T.
+    let (leaf, _) = prove_leaf_mixed(&wide, wide_leaf.h_out, &[tx(1, 0)], 1, &ok).expect("a leaf of T'");
+    let wide_leaves = vec![wide_leaf, leaf];
     let (node, hints) = node_witness(guests, wide.digest, &wide.words, &wide_leaves).expect("a node of T'");
     assert!(execute(&guests.node, &hints.0, node.statement(guests, wide.digest)).is_ok());
     let (node, mut hints) = node_witness(guests, wide.digest, &wide.words, &wide_leaves).expect("a node of T'");

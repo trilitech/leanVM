@@ -258,4 +258,43 @@ mod tests {
             assert!(Bytecode::from_prepared(&[prepared.as_slice(), &[0]].concat()).is_err());
         }
     }
+
+    /// A program of XORs with random operands, of `2^variables` stacked words.
+    fn xor_program(variables: usize, next: &mut impl FnMut() -> u64) -> Vec<u64> {
+        let n = 1 << (variables - BUS_BITS);
+        let mut stacked_bytecode = vec![0u64; 1 << variables];
+        stacked_bytecode[3 * n..4 * n].fill(1 << OP_XOR);
+        stacked_bytecode[4 * n..7 * n].fill_with(next);
+        stacked_bytecode
+    }
+
+    #[test]
+    fn evaluate_many_is_each_evaluate() {
+        // Several programs of one size, at sizes on both sides of the block split: each of `evaluate_many`'s values,
+        // in order, is that program's `evaluate` and its fold. Programs of two sizes, or a point of another length,
+        // are refused.
+        let mut next = xorshift(0x2545_F491_4F6C_DD1D);
+        for variables in [BUS_BITS + 3, BLOCK_LOG + 2] {
+            let stacked: Vec<Vec<u64>> = (0..4).map(|_| xor_program(variables, &mut next)).collect();
+            let bytecodes: Vec<Bytecode> = stacked.iter().map(|s| Bytecode::new(s).expect("a program")).collect();
+            let refs: Vec<&Bytecode> = bytecodes.iter().collect();
+            let point: Vec<E> = (0..variables).map(|_| E::new(next(), next(), next())).collect();
+            let many = Bytecode::evaluate_many(&refs, &point).expect("one size");
+            assert_eq!(many.len(), bytecodes.len());
+            for ((value, bytecode), words) in many.iter().zip(&bytecodes).zip(&stacked) {
+                let words: Vec<K> = words.iter().map(|&word| K(word)).collect();
+                assert_eq!(Ok(*value), bytecode.evaluate(&point));
+                assert_eq!(Ok(*value), multilinear_eval(&words, &point));
+            }
+            assert!(
+                (1..many.len()).all(|i| !many[..i].contains(&many[i])),
+                "distinct programs, distinct values"
+            );
+            assert_eq!(Bytecode::evaluate_many(&[], &point), Ok(vec![]));
+            assert!(Bytecode::evaluate_many(&refs, &point[1..]).is_err());
+            let smaller = Bytecode::new(&xor_program(variables - 1, &mut next)).expect("a smaller program");
+            assert!(Bytecode::evaluate_many(&[refs[0], &smaller], &point).is_err());
+            assert!(Bytecode::evaluate_many(&[refs[0], &smaller], &point[1..]).is_err());
+        }
+    }
 }

@@ -45,7 +45,7 @@ fn split_at_functions(source: &str) -> (&str, &str) {
 
 /// Upstream's guest without its `main` ([`crate::tree::library`]) and `zk_child.py` joined, `zk_child.py`'s constants
 /// after upstream's and its functions after upstream's (a program's constants precede its functions), then `main`.
-fn zk_guest_source(main: &str) -> String {
+pub(crate) fn zk_guest_source(main: &str) -> String {
     let library = crate::tree::library();
     let (constants, functions) = split_at_functions(&library);
     let (zk_constants, zk_functions) = split_at_functions(ZK_CHILD);

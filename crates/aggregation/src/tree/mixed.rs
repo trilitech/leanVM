@@ -91,10 +91,11 @@ impl<'a> ProgramTable<'a> {
     }
 
     /// The mixed chain over `members` from `h`: each link `H(h | iv | pi)`, `iv` the zk IV of the member's program.
-    /// `None` if a member names a slot the table does not fill.
+    /// `None` if a member names a slot the table does not fill, or has a public input with a cell whose top limb is
+    /// not zero, which no hashed cell has (`cells::cell_bytes`) and so no leaf's member.
     pub fn chain(&self, mut h: [F192; 2], members: &[Member]) -> Option<[F192; 2]> {
         for &(slot, pi) in members {
-            if slot >= self.programs.len() {
+            if slot >= self.programs.len() || !is_cell_pair(&pi) {
                 return None;
             }
             h = cell_hash(h.into_iter().chain(self.ivs[slot]).chain(pi));
@@ -147,14 +148,28 @@ pub fn mixed_guests(kbc: usize, shapes: &ZkShapes) -> &'static Guests {
     static GUESTS: OnceLock<Mutex<HashMap<(usize, ZkShapes), &'static Guests>>> = OnceLock::new();
     let mut guests = GUESTS.get_or_init(Default::default).lock().unwrap();
     guests.entry((kbc, *shapes)).or_insert_with(|| {
-        let main = [BATCH_SOURCE, "\n\n", MIXED_LEAF_MAIN].concat();
-        let foreign_vars = MIXED_PROG_BITS + kbc + verifier::layout::BUS_BITS;
-        let mut extra = tree_replacements(kbc, foreign_vars);
-        extra.extend(mixed_replacements());
-        Box::leak(Box::new(Guests::new(foreign_vars, |min_log_size| {
-            compile_zk_guest(&main, kbc, shapes, extra.clone(), min_log_size)
+        Box::leak(Box::new(Guests::new(mixed_foreign_vars(kbc), |min_log_size| {
+            compile_mixed_leaf(MIXED_LEAF_MAIN, kbc, shapes, min_log_size)
         })))
     })
+}
+
+/// The variables of `P` over `2^kbc`-instruction programs: the slot's bits, then a stacked bytecode's.
+fn mixed_foreign_vars(kbc: usize) -> usize {
+    MIXED_PROG_BITS + kbc + verifier::layout::BUS_BITS
+}
+
+/// The mixed leaf whose `main` is `leaf_main` (`tree_mixed_leaf.py`, or a test's mutant of it), on `tree_batch.py` and
+/// the zk guest's library, for `2^kbc`-instruction programs of `shapes`, padded to at least `2^min_log_size`.
+fn compile_mixed_leaf(leaf_main: &str, kbc: usize, shapes: &ZkShapes, min_log_size: usize) -> isa::CompiledProgram {
+    let mut extra = tree_replacements(kbc, mixed_foreign_vars(kbc));
+    extra.extend(mixed_replacements());
+    compile_zk_guest(&mixed_leaf_source(leaf_main), kbc, shapes, extra, min_log_size)
+}
+
+/// The mixed leaf's own source, before the zk guest's library: `tree_batch.py`, then `leaf_main`.
+fn mixed_leaf_source(leaf_main: &str) -> String {
+    [BATCH_SOURCE, "\n\n", leaf_main].concat()
 }
 
 /// A mixed leaf's child: its program's slot, its public input and its zk proof.
@@ -167,11 +182,33 @@ pub(crate) fn leaf_witness_mixed(
     children: &[MixedChild],
     shapes: &ZkShapes,
 ) -> Result<(TreeProof, Hints), AggregateError> {
+    leaf_witness_mixed_bits(table, h_in, children, shapes, slot_bits)
+}
+
+/// The bits of `slot`, lowest first: the slot's coordinates in `P`.
+fn slot_bits(slot: usize) -> Vec<F192> {
+    (0..MIXED_PROG_BITS)
+        .map(|k| if slot >> k & 1 == 1 { F192::ONE } else { F192::ZERO })
+        .collect()
+}
+
+/// [`leaf_witness_mixed`], each child's slot named in the witness and in its claim's point by `bits(slot)`: the
+/// slot's bits, or, for a test of the leaf's boolean check, others.
+fn leaf_witness_mixed_bits(
+    table: &ProgramTable,
+    h_in: [F192; 2],
+    children: &[MixedChild],
+    shapes: &ZkShapes,
+    bits: impl Fn(usize) -> Vec<F192>,
+) -> Result<(TreeProof, Hints), AggregateError> {
     if children.is_empty() || children.len() > crate::MAX_RECURSIONS {
         return Err(AggregateError::InvalidInput("1 to MAX_RECURSIONS children"));
     }
     if children.iter().any(|&(slot, _, _)| slot >= table.programs.len()) {
         return Err(AggregateError::InvalidInput("children of the table's programs"));
+    }
+    if !children.iter().all(|(_, pi, _)| is_cell_pair(pi)) {
+        return Err(AggregateError::InvalidInput("public inputs of zero top limbs"));
     }
     let verified = TieredProver::map_collect(children.len(), |i| {
         let (slot, pi, proof) = &children[i];
@@ -184,9 +221,7 @@ pub(crate) fn leaf_witness_mixed(
     let mut claims = Vec::with_capacity(children.len());
     for ((slot, pi, _), child) in children.iter().zip(verified) {
         let (sub, x) = child?;
-        let bits: Vec<F192> = (0..MIXED_PROG_BITS)
-            .map(|k| if slot >> k & 1 == 1 { F192::ONE } else { F192::ZERO })
-            .collect();
+        let bits = bits(*slot);
         let mut entry = pi.to_vec();
         entry.extend(&bits);
         hints.push("tree_mixed_child", entry);
@@ -201,7 +236,7 @@ pub(crate) fn leaf_witness_mixed(
     let members: Vec<Member> = children.iter().map(|(slot, pi, _)| (*slot, *pi)).collect();
     let leaf = TreeProof {
         h_in,
-        h_out: table.chain(h_in, &members).expect("the slots were checked"),
+        h_out: table.chain(h_in, &members).expect("the children were checked"),
         foreign,
         bytecodes: None,
         proof: vec![],
