@@ -155,8 +155,14 @@ impl Bytecode {
     /// The low coordinates' eq table weighs the values of a block, and the high coordinates' weighs the blocks. Within
     /// a block, the weights of a value's positions are summed before it multiplies them, once per distinct value.
     pub fn evaluate(&self, point: &[E]) -> Result<E, VerifierError> {
+        Ok(Self::evaluate_many(&[self], point)?[0])
+    }
+
+    /// Each of `bytecodes`, all of one length, at the same `point`: [`Bytecode::evaluate`] of each, the eq tables
+    /// computed once for all of them (most of a small bytecode's evaluation).
+    pub fn evaluate_many(bytecodes: &[&Self], point: &[E]) -> Result<Vec<E>, VerifierError> {
         require(
-            point.len() < 64 && self.len == 1 << point.len(),
+            point.len() < 64 && bytecodes.iter().all(|b| b.len == 1 << point.len()),
             VerifierError::MultilinearSize,
         )?;
         let (low, high) = point.split_at(point.len().min(BLOCK_LOG));
@@ -167,12 +173,16 @@ impl Bytecode {
                 .map(|(word, at)| at.iter().map(|&i| low_weights[i as usize]).sum::<E>() * *word)
                 .sum::<E>()
         };
-        Ok(self
-            .blocks
+        Ok(bytecodes
             .iter()
-            .zip(&high_weights)
-            .map(|(block, &weight)| weight * block_value(block))
-            .sum())
+            .map(|b| {
+                b.blocks
+                    .iter()
+                    .zip(&high_weights)
+                    .map(|(block, &weight)| weight * block_value(block))
+                    .sum()
+            })
+            .collect())
     }
 }
 
