@@ -131,7 +131,7 @@ fn zk_tables_extend_upstreams_map() {
         "YR_LOG_CAP",
         "LIG_ROW_CAP",
     ];
-    for kbc in [14, 15] {
+    for kbc in [entries::TZEL_KBC] {
         let before = crate::placeholders::placeholder_map(kbc);
         let map = zk_placeholder_map(kbc, &ZkShapes::TZEL);
         let sizes = ZkShapes::TZEL.sizes().count();
@@ -151,10 +151,10 @@ fn zk_tables_extend_upstreams_map() {
     }
 }
 
-/// Every baked entry is the native verifier's zk stack for its shape: TzEL's, at each program size.
+/// Every baked entry is the native verifier's zk stack for its shape: TzEL's, at its programs' one size.
 #[test]
 fn the_baked_lane_maps_are_the_native_zk_stacks() {
-    for kbc in [14, 15] {
+    for kbc in [entries::TZEL_KBC] {
         let map = zk_placeholder_map(kbc, &ZkShapes::TZEL);
         let baked = entries(kbc, &ZkShapes::TZEL);
         let get = |name: &str| ints(&map, name);
@@ -460,12 +460,13 @@ fn the_zk_leaf_refuses_tampered_hints_at_an_odd_bus_depth() {
 }
 
 /// A zk child read from TzEL's fixtures: the public input's bytes and halves, and the proof.
-type Fixture = ([u8; 32], [F192; 2], Vec<u8>);
+pub(crate) type Fixture = ([u8; 32], [F192; 2], Vec<u8>);
 
 /// TzEL's 11 programs and two zk proofs of each at 1/16, from the directory `TZEL_ZK_FIXTURES` (TzEL's
 /// `circuit/examples/zk_agg_cost.rs`, `KIND=fixtures`): its guest `tzel.py`, compiled here per program, and per
-/// program and witness `w` the public input's 32 bytes and the proof, `<kind>_<n>_<w>.{pi,proof}`.
-fn tzel_fixtures() -> Vec<(String, Program, [Fixture; 2])> {
+/// program and witness `w` the public input's 32 bytes and the proof, `<kind>_<n>_<w>.{pi,proof}`. Each program is
+/// padded to `2^TZEL_KBC` instructions, as TzEL compiles it, so that one mixed tree takes all of them.
+pub(crate) fn tzel_fixtures() -> Vec<(String, Program, [Fixture; 2])> {
     let dir = std::path::PathBuf::from(
         std::env::var("TZEL_ZK_FIXTURES").expect("TZEL_ZK_FIXTURES, the directory of TzEL's zk proofs"),
     );
@@ -491,7 +492,12 @@ fn tzel_fixtures() -> Vec<(String, Program, [Fixture; 2])> {
                 ("N_INPUTS".to_string(), n.to_string()),
             ]);
             let ast = zkdsl_compiler::parse_with_replacements(&guest, &map).expect("parse the TzEL guest");
-            let program = Program::from(zkdsl_compiler::compile(&ast));
+            let program = Program::from(zkdsl_compiler::compile_padded(&ast, entries::TZEL_KBC));
+            assert_eq!(
+                kbc_of(&program),
+                entries::TZEL_KBC,
+                "a TzEL program fits 2^TZEL_KBC instructions"
+            );
             let fixture = |w: usize| -> Fixture {
                 let base = dir.join(format!("{kind}_{n}_{w}"));
                 let bytes: [u8; 32] = std::fs::read(base.with_extension("pi")).expect("a public input")[..]

@@ -54,13 +54,19 @@ impl ZkChild {
     }
 }
 
+/// `log_2` of every TzEL program's instructions: TzEL pads each to `2^TZEL_KBC` (`compile_padded`), the shield's own
+/// size, so that one mixed tree's leaf (`tree::mixed`), specialised to one bytecode size, verifies all of them.
+pub const TZEL_KBC: usize = 15;
+
 /// TzEL's 11 programs at rate 1/16, as their F192 zk proofs announce them (TzEL's `circuit/examples/zk_agg_cost.rs`,
 /// `KIND=shapes`, two witnesses a program): one shape a program, whatever the witness. TzEL's
 /// `circuit/tests/zk_children.rs` checks them against real proofs, and `tests::tzels_shapes_pass_the_zk_leafs_tests`
 /// (ignored, on TzEL's proofs) runs the zk leaf's acceptance, rows, entry and tamper tests on each.
 ///
-/// The table rows are F128's (the programs compile to the same bytecode); the record's counts grew by 7 hidden
-/// scalars and 14 auxiliary values and rows each.
+/// Every program is padded to `2^TZEL_KBC` instructions (TzEL's `PROGRAM_LOG_SIZE`): the padding leaves the table
+/// rows as they were, and of the counts it changes only the 2-input programs' (their zk stack grew: 1905, 500, 537
+/// where they were 1867, 494, 531 at `2^14`). The table rows are F128's; the record's counts grew by 7 hidden scalars
+/// and 14 auxiliary values and rows each at F192.
 pub const TZEL_CHILDREN: [ZkChild; 11] = {
     const fn tx(kbc: usize, log_memory: usize, table_rows: [u64; N_TABLES], counts: [usize; 3]) -> ZkChild {
         ZkChild {
@@ -75,17 +81,17 @@ pub const TZEL_CHILDREN: [ZkChild; 11] = {
         // shield
         tx(15, 13, [666, 822, 2341, 808, 299, 241], [1841, 494, 531]),
         // transfers of 1 to 5 inputs
-        tx(14, 13, [841, 1416, 1909, 1067, 331, 302], [1838, 494, 531]),
-        tx(14, 14, [1533, 2370, 2572, 1696, 653, 586], [1867, 494, 531]),
-        tx(14, 15, [2229, 3326, 3236, 2325, 975, 869], [1905, 500, 537]),
-        tx(14, 15, [2930, 4286, 3901, 2954, 1297, 1152], [1934, 500, 537]),
-        tx(14, 15, [3636, 5244, 4567, 3583, 1619, 1435], [1934, 500, 537]),
+        tx(15, 13, [841, 1416, 1909, 1067, 331, 302], [1838, 494, 531]),
+        tx(15, 14, [1533, 2370, 2572, 1696, 653, 586], [1905, 500, 537]),
+        tx(15, 15, [2229, 3326, 3236, 2325, 975, 869], [1905, 500, 537]),
+        tx(15, 15, [2930, 4286, 3901, 2954, 1297, 1152], [1934, 500, 537]),
+        tx(15, 15, [3636, 5244, 4567, 3583, 1619, 1435], [1934, 500, 537]),
         // unshields of 1 to 5 inputs
-        tx(14, 13, [842, 1467, 1899, 1061, 329, 298], [1838, 494, 531]),
-        tx(14, 14, [1535, 2421, 2562, 1690, 651, 582], [1867, 494, 531]),
-        tx(14, 15, [2231, 3380, 3226, 2319, 973, 865], [1905, 500, 537]),
-        tx(14, 15, [2932, 4336, 3891, 2948, 1295, 1148], [1934, 500, 537]),
-        tx(14, 15, [3637, 5295, 4557, 3577, 1617, 1431], [1934, 500, 537]),
+        tx(15, 13, [842, 1467, 1899, 1061, 329, 298], [1838, 494, 531]),
+        tx(15, 14, [1535, 2421, 2562, 1690, 651, 582], [1905, 500, 537]),
+        tx(15, 15, [2231, 3380, 3226, 2319, 973, 865], [1905, 500, 537]),
+        tx(15, 15, [2932, 4336, 3891, 2948, 1295, 1148], [1934, 500, 537]),
+        tx(15, 15, [3637, 5295, 4557, 3577, 1617, 1431], [1934, 500, 537]),
     ]
 };
 

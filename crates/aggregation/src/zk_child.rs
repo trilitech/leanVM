@@ -29,7 +29,7 @@ mod tables;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) use entries::zk_child_hints;
-pub use entries::{TZEL_CHILDREN, ZkChild};
+pub use entries::{TZEL_CHILDREN, TZEL_KBC, ZkChild};
 
 const ZK_CHILD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../guests/zk_child.py"));
 
