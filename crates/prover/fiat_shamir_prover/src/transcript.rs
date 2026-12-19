@@ -13,6 +13,15 @@ pub struct ProverState {
     proof: Vec<u8>,
     /// The openings so far, in protocol order.
     openings: Vec<Vec<u8>>,
+    /// A zk-mode prover's one-time pads (`doc/zk-mode.md`, "The hidden section and the pads"): while `hiding`, the
+    /// `next`-th scalar sent travels as itself plus `keys[next]`, which is what the state absorbs. Empty for a plain
+    /// proof.
+    keys: Vec<F192>,
+    next: usize,
+    hiding: bool,
+    /// Set by a zk-mode prover whose public challenges failed a hiding check (`doc/zk-mode.md`, section 4.9): the
+    /// proof is to be discarded and proved again from fresh randomness.
+    rejected: bool,
 }
 
 impl ProverState {
@@ -31,7 +40,43 @@ impl ProverState {
             fs,
             proof: Vec::new(),
             openings: Vec::new(),
+            keys: Vec::new(),
+            next: 0,
+            hiding: false,
+            rejected: false,
         }
+    }
+
+    /// The pads the hidden scalars take, in order (`doc/zk-mode.md`, "The hidden section and the pads").
+    pub fn set_keys(&mut self, keys: Vec<F192>) {
+        self.keys = keys;
+    }
+
+    /// Start or stop sending scalars under the pads.
+    pub fn set_hiding(&mut self, hiding: bool) {
+        self.hiding = hiding;
+    }
+
+    /// Mark this proof as one to discard: a zk-mode hiding check failed on its challenges.
+    pub fn reject(&mut self) {
+        self.rejected = true;
+    }
+
+    /// Whether [`Self::reject`] was called.
+    pub fn rejected(&self) -> bool {
+        self.rejected
+    }
+
+    /// How many pads the hidden scalars have taken.
+    pub fn keys_used(&self) -> usize {
+        self.next
+    }
+
+    /// The proof so far, as [`Self::into_proof`] would give it: what a verifier walking the transcript up to here reads.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut proof = self.proof.clone();
+        proof.extend(self.openings.iter().rev().flatten());
+        proof
     }
 
     pub fn into_proof(mut self) -> Vec<u8> {
@@ -60,6 +105,14 @@ impl ProverState {
     /// inseparable: you cannot send without binding).
     #[inline]
     pub fn add_scalar(&mut self, x: F192) {
+        let x = if self.hiding {
+            // Addition in characteristic two.
+            let key = self.keys[self.next];
+            self.next += 1;
+            x + key
+        } else {
+            x
+        };
         self.fs.observe(x);
         self.send(x.to_limbs());
     }
