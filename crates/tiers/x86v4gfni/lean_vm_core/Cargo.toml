@@ -31,3 +31,4 @@ fiat_shamir_prover = { package = "fiat_shamir_prover_x86v4gfni", path = "../fiat
 keccak_gkr = { package = "keccak_gkr_x86v4gfni", path = "../keccak_gkr" }
 verifier = { path = "../../../verifier" }
 tracing = "0.1.26"
+rand = "0.9"

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use verifier::E;
+use verifier::zk::ZkRandomness;
 
 /// The prover, dispatched on the CPU: what the shared crates (`aggregation`, `lean_vm`) prove and dispatch through.
 pub struct TieredProver;
@@ -50,6 +51,20 @@ macro_rules! tiers {
                 match self {
                     $(#[$cfg] Tier::$tier => $tier::BaseProver::prove(program, witness, public_input, log_inv_rate),)*
                     Tier::base => base::BaseProver::prove(program, witness, public_input, log_inv_rate),
+                }
+            }
+
+            fn prove_zk(
+                self,
+                program: &Program,
+                witness: &[(String, Vec<Vec<E>>)],
+                public_input: [E; 2],
+                log_inv_rate: usize,
+                rng: &mut dyn ZkRandomness,
+            ) -> Result<(Vec<u8>, Stats), String> {
+                match self {
+                    $(#[$cfg] Tier::$tier => $tier::BaseProver::prove_zk(program, witness, public_input, log_inv_rate, rng),)*
+                    Tier::base => base::BaseProver::prove_zk(program, witness, public_input, log_inv_rate, rng),
                 }
             }
 
@@ -191,6 +206,18 @@ impl TieredProver {
         tier().prove(program, witness, public_input, log_inv_rate)
     }
 
+    /// [`base::BaseProver::prove_zk`]: a zk-mode proof (`doc/zk-mode.md`), every random value drawn from `rng`, which
+    /// must be secret and serve one proof only ([`os_zk_stream`]).
+    pub fn prove_zk(
+        program: &Program,
+        witness: &[(String, Vec<Vec<E>>)],
+        public_input: [E; 2],
+        log_inv_rate: usize,
+        rng: &mut dyn ZkRandomness,
+    ) -> Result<(Vec<u8>, Stats), String> {
+        tier().prove_zk(program, witness, public_input, log_inv_rate, rng)
+    }
+
     /// `f(i)` for every `i < n`, on the thread pool. `f` must not dispatch to the pool itself.
     pub fn map_collect<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         base::BaseProver::map_collect(n, f)
@@ -205,4 +232,10 @@ impl TieredProver {
     pub fn dot_rows(rows: &[u64], weights: &[E]) -> Vec<E> {
         tier().dot_rows(rows, weights)
     }
+}
+
+/// A zk-mode prover's default randomness, a fresh seed from the operating system for one proof
+/// ([`base::cpu::os_zk_stream`]).
+pub fn os_zk_stream() -> verifier::zk::ZkStream {
+    base::cpu::os_zk_stream()
 }

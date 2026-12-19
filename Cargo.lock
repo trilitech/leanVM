@@ -578,6 +578,7 @@ dependencies = [
  "parallel",
  "pcs_armaes",
  "primitives_armaes",
+ "rand",
  "tracing",
  "verifier",
 ]
@@ -592,6 +593,7 @@ dependencies = [
  "parallel",
  "pcs_armsha3",
  "primitives_armsha3",
+ "rand",
  "tracing",
  "verifier",
 ]
@@ -606,6 +608,7 @@ dependencies = [
  "parallel",
  "pcs_x86avx2",
  "primitives_x86avx2",
+ "rand",
  "tracing",
  "verifier",
 ]
@@ -620,6 +623,7 @@ dependencies = [
  "parallel",
  "pcs_x86v3clmul",
  "primitives_x86v3clmul",
+ "rand",
  "tracing",
  "verifier",
 ]
@@ -634,6 +638,7 @@ dependencies = [
  "parallel",
  "pcs_x86v3gfni",
  "primitives_x86v3gfni",
+ "rand",
  "tracing",
  "verifier",
 ]
@@ -648,6 +653,7 @@ dependencies = [
  "parallel",
  "pcs_x86v4",
  "primitives_x86v4",
+ "rand",
  "tracing",
  "verifier",
 ]
@@ -662,6 +668,7 @@ dependencies = [
  "parallel",
  "pcs_x86v4gfni",
  "primitives_x86v4gfni",
+ "rand",
  "tracing",
  "verifier",
 ]
