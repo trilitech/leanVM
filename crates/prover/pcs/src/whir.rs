@@ -1139,6 +1139,10 @@ pub(crate) mod forge {
 }
 
 #[cfg(test)]
+#[path = "whir_hiding.rs"]
+mod hiding_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::stack_open::{RingSwitchOpen, StackClaim, open_batch_mixed_whir_stacked};
