@@ -534,7 +534,7 @@ fn the_kernel_check_passes_at_every_layout_shape() {
 
 /// The predicate's cost at TzEL's sizes, `2^18` to `2^20`, on the fast path (40 data lanes) and on the full one (8),
 /// with 30 and 300 public claims.
-/// `cargo test --release -p stable_pcs kernel_check_cost -- --ignored --nocapture`
+/// `cargo test --release -p pcs kernel_check_cost -- --ignored --nocapture`
 #[test]
 #[ignore = "manual cost measurement"]
 fn kernel_check_cost() {

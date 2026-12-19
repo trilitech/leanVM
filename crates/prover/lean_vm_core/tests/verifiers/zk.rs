@@ -462,7 +462,7 @@ fn the_hiding_checks_pass_on_varied_proofs() {
 
 /// `Pr[not G]` measured: the hiding checks' rejections over `ZK_COUNTER_PROOFS` (default 2000) zk proofs of varied
 /// programs and rates.
-/// `cargo test --release -p stable_lean_vm_core --test verifiers count_zk_rejections -- --ignored --nocapture`
+/// `cargo test --release -p lean_vm_core --test verifiers count_zk_rejections -- --ignored --nocapture`
 #[test]
 #[ignore = "long measurement"]
 fn count_zk_rejections() {
