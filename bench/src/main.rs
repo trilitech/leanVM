@@ -8,6 +8,7 @@ use dispatch::TieredProver as P;
 
 mod benchmark;
 mod fibonacci;
+mod prove_file;
 mod report;
 mod signing;
 
@@ -42,7 +43,26 @@ fn run(cli: Cli) {
                 plan,
             );
         }
-        Command::Fibonacci { n } => fibonacci::run_fibonacci(n, cli.log_inv_rate, plan),
+        Command::Fibonacci { n, zk_seed, proof_out } => {
+            fibonacci::run_fibonacci(n, cli.log_inv_rate, zk_seed, proof_out.as_deref(), plan)
+        }
+        Command::Prove {
+            source,
+            replace,
+            witness_file,
+            zk_seed,
+            out_dir,
+        } => {
+            let request = prove_file::Request {
+                source,
+                replacements: replace,
+                witness_file,
+                log_inv_rate: cli.log_inv_rate,
+                zk_seed,
+                out_dir,
+            };
+            prove_file::run(&request).unwrap_or_else(|e| panic!("{e}"));
+        }
         Command::Sign { xmss, sphincs, json } => signing::run_signing(xmss, sphincs, cli.threads, json, plan),
     }
 }
@@ -137,6 +157,32 @@ enum Command {
         /// Number of recurrence steps.
         #[arg(long, default_value = "2000000")]
         n: usize,
+        /// Prove in zk mode (`doc/zk-mode.md`), the randomness the stream of this 32-byte seed, in hex. The same seed
+        /// gives the same proof.
+        #[arg(long, value_parser = parse_seed)]
+        zk_seed: Option<[u8; 32]>,
+        /// Write the proof's bytes to this file.
+        #[arg(long)]
+        proof_out: Option<std::path::PathBuf>,
+    },
+    /// Prove a zkDSL program and its statement from its source file, check the proof, and write `bytecode.bin`,
+    /// `public_input.bin` and `proof.bin` as `formal/lean_vm/scripts/export-rust.sh` does. The statement is the
+    /// source's `# public_input:` and `# witness` annotations.
+    Prove {
+        /// The zkDSL source.
+        source: std::path::PathBuf,
+        /// A placeholder's value, `NAME=VALUE`, as `parse_with_replacements` takes it. Repeatable.
+        #[arg(long, value_parser = parse_replacement)]
+        replace: Vec<(String, String)>,
+        /// More `# witness <name>: <elt>, ...` lines, after the source's own.
+        #[arg(long)]
+        witness_file: Option<std::path::PathBuf>,
+        /// Prove in zk mode, the randomness the stream of this 32-byte seed, in hex.
+        #[arg(long, value_parser = parse_seed)]
+        zk_seed: Option<[u8; 32]>,
+        /// The directory the case files are written to.
+        #[arg(long)]
+        out_dir: std::path::PathBuf,
     },
     /// Generate keys and sign with each on the prover's thread pool, then verify. At least one count must be nonzero.
     Sign {
@@ -150,6 +196,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `NAME=VALUE`.
+fn parse_replacement(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or("a replacement is NAME=VALUE")?;
+    Ok((name.to_string(), value.to_string()))
+}
+
+/// A 32-byte seed from 64 hex digits.
+fn parse_seed(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err("a seed is 64 hex digits".to_string());
+    }
+    let mut seed = [0u8; 32];
+    for (byte, pair) in seed.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?;
+    }
+    Ok(seed)
 }
 
 fn main() {
