@@ -7,6 +7,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Test-only hooks for the provers' tests (`zk_checks::force_rejections`); never enable in production.
+test-hooks = []
+
 [dependencies]
 parallel.workspace = true
 primitives.workspace = true
@@ -15,6 +19,7 @@ tracing.workspace = true
 verifier.workspace = true
 
 [dev-dependencies]
+verifier = { workspace = true, features = ["test-hooks"] }
 primitives = { workspace = true, features = ["test-util"] }
 rand.workspace = true
 allocator.workspace = true

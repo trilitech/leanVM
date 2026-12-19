@@ -51,10 +51,13 @@
 
 use fiat_shamir_prover::{GrindFailed, ProverState};
 use primitives::field::{F64, F192, powers};
+use primitives::multilinear::mle_eval_par;
 
 use super::ring_switch;
-use super::whir::ProverData;
-use verifier::{MAX_STACKED_CLAIMS, WhirConfig};
+use super::whir::{self, Commitment, ProverData};
+use crate::zk_checks;
+use verifier::zk::{UNIFORM_LANES, ZkRandomness, ZkStack};
+use verifier::{INITIAL_FOLDING_FACTOR, MAX_STACKED_CLAIMS, WhirConfig};
 
 mod basis;
 
@@ -220,7 +223,205 @@ pub fn open_batch_mixed_whir_stacked(
 
     // 4. One WHIR over the full stack against the combined claim (the
     //    prover takes the stack; no copy).
-    super::whir::recursive_prover_with_prepared_basis(config, log_n, stack, initial_basis, target, prover_data, ps)
+    let level0 = whir::Level0::Lanes {
+        witness: stack,
+        basis: initial_basis,
+    };
+    super::whir::recursive_prover_with_prepared_basis(config, log_n, level0, target, prover_data, ps)
+}
+
+// ---------------------------------------------------------------------------
+// Zk mode
+// ---------------------------------------------------------------------------
+
+/// A zk stack's commitment ([`commit_zk`]), for [`open_zk`].
+pub struct ZkCommitted {
+    prover_data: ProverData,
+    log_inv_rate: usize,
+    /// The OOD claim, the zk stack's MLE at the OOD point.
+    ood: StackClaim,
+    /// The zk stack's words: the data and the keys in their lanes, the uniform lanes, zero elsewhere.
+    message: Vec<F64>,
+    stack: ZkStack,
+    /// The plain stack's words, which the lane map places.
+    data_words: usize,
+}
+
+/// Commit to a zk stack (`doc/zk-mode.md`, "Commit" and "The zk layout") and take its OOD sample: the stack `zk` lays
+/// out, the plain stack's words `stack` in the lanes its lane map gives, the key words `keys` from its key block, its
+/// uniform lanes, every lane padded, every level-0 leaf salted, the randomness drawn from `rng` in the note's order:
+/// the uniform lanes' words, lane by lane, then each lane's padding, lane 0 first, then each leaf's salt, leaf 0
+/// first.
+pub fn commit_zk(
+    ps: &mut ProverState,
+    stack: &[F64],
+    keys: &[F64],
+    zk: &ZkStack,
+    log_inv_rate: usize,
+    rng: &mut dyn ZkRandomness,
+) -> ZkCommitted {
+    let log_n = zk.stack_log;
+    let lane = 1usize << zk.lane_vars();
+    let npad = verifier::derive_zk_config(log_n, log_inv_rate)
+        .unwrap_or_else(|e| panic!("zk whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"))
+        .padding;
+    let mut message = vec![F64::ZERO; zk.lanes() * lane];
+    assert!(stack.len() <= zk.lane_map.len() * lane, "the lane map covers the stack");
+    for (words, &to) in stack.chunks(lane).zip(&zk.lane_map) {
+        message[to * lane..][..words.len()].copy_from_slice(words);
+    }
+    message[zk.keys_offset..][..keys.len()].copy_from_slice(keys);
+    for l in zk.random_lanes() {
+        for word in &mut message[l * lane..][..lane] {
+            *word = F64(rng.next_word());
+        }
+    }
+    let pads: Vec<F64> = (0..zk.lanes() * npad).map(|_| F64(rng.next_word())).collect();
+    let leaves = 1usize << (log_n - INITIAL_FOLDING_FACTOR + log_inv_rate);
+    let salts: Vec<F64> = (0..leaves * verifier::zk::SALT_WORDS)
+        .map(|_| F64(rng.next_word()))
+        .collect();
+    let (Commitment { root }, prover_data) = whir::commit_padded(&message, log_n, log_inv_rate, pads, salts);
+    ps.add_root(&root);
+    let ood = crate::ood::ood_sample(ps, &message, log_n);
+    ZkCommitted {
+        prover_data,
+        log_inv_rate,
+        ood,
+        message,
+        stack: zk.clone(),
+        data_words: stack.len(),
+    }
+}
+
+/// The ring switch's map, its coordinate weights (`verifier`'s `ring_switch`). A zk-mode proof draws it right after the
+/// Keccak reduction, where its verifier reads the ring switch.
+pub struct RingMap(pub(crate) [F192; crate::tensor_algebra::DEGREE_E]);
+
+pub fn ring_map(ps: &mut ProverState) -> RingMap {
+    RingMap(ring_switch::build_coordinate_weights(
+        &ring_switch::sample_map_challenges(ps),
+    ))
+}
+
+/// The zk stack's group claim (`doc/zk-mode.md`, "The group claim"): a point `p_j` of a lane's variables per uniform
+/// lane, then a scalar `c_j` per uniform lane, and the value `sum_j c_j lane_(u_j)(p_j)`, sent.
+pub(crate) struct GroupClaim {
+    pub(crate) points: Vec<Vec<F192>>,
+    pub(crate) scales: Vec<F192>,
+    pub(crate) value: F192,
+}
+
+fn group_claim(ps: &mut ProverState, message: &[F64], log_n: usize) -> GroupClaim {
+    let lane_vars = log_n - INITIAL_FOLDING_FACTOR;
+    let points: Vec<Vec<F192>> = UNIFORM_LANES.iter().map(|_| ps.sample_vec(lane_vars)).collect();
+    let scales = ps.sample_vec(UNIFORM_LANES.len());
+    let value = (UNIFORM_LANES.iter().zip(&points).zip(&scales)).fold(F192::ZERO, |acc, ((&lane, point), &c)| {
+        acc + c * mle_eval_par(&message[lane << lane_vars..][..1 << lane_vars], point)
+    });
+    ps.add_scalar(value);
+    GroupClaim { points, scales, value }
+}
+
+/// Open a zk stack ([`commit_zk`]) in the clear (`doc/zk-mode.md`, "The stack's opening in zk mode"): the group claim,
+/// then one batching challenge whose powers take, in order, the ring-switched claims, the point claims, the OOD claim,
+/// the key vector's two claims and the group claim. `point_claims` and `ring` are on the zk stack's words (their
+/// values unread). `key_words` gives, from the powers, the weight the batched claim puts on the key block's words: the
+/// key parts of the data claims' values and the two key claims (`verifier::zk::outer::opening_keys`). Level 0 runs on
+/// the weight written out. If a hiding check fails, the transcript is marked rejected ([`ProverState::reject`]).
+///
+/// # Errors
+///
+/// [`GrindFailed`] if a query grind finds no nonce below [`fiat_shamir_prover::GRIND_TRIES`].
+pub fn open_zk(
+    ps: &mut ProverState,
+    committed: ZkCommitted,
+    point_claims: &[StackClaim],
+    ring: &RingSwitchOpen,
+    map: RingMap,
+    key_words: impl Fn(&[F192]) -> Vec<F192>,
+) -> Result<(), GrindFailed> {
+    let ZkCommitted {
+        prover_data,
+        log_inv_rate,
+        ood,
+        message,
+        stack: zk,
+        data_words,
+    } = committed;
+    let log_n = zk.stack_log;
+    let config = verifier::derive_zk_config(log_n, log_inv_rate)
+        .unwrap_or_else(|e| panic!("zk whir config for log_n={log_n}, log_inv_rate={log_inv_rate}: {e}"));
+    let group = group_claim(ps, &message, log_n);
+    let claims: Vec<&StackClaim> = point_claims.iter().chain([&ood]).collect();
+    let n = ring.claims.len() + claims.len() + verifier::zk::outer::ZK_EXTRA_CLAIMS;
+    // The prover refuses a shape past the limit before it commits (`lean_vm_core`'s `zk_claims_fit`).
+    assert!(n <= MAX_STACKED_CLAIMS);
+    let lambdas = powers(ps.sample(), n);
+    let weights = zk_checks::ClaimWeights {
+        ring,
+        map: &map,
+        claims: &claims,
+        key_words: &key_words,
+        keys_offset: zk.keys_offset,
+        log_n,
+    };
+    let mut dense = tracing::info_span!("Weight").in_scope(|| weights.batched(&lambdas[..n - 1]));
+    let key_words_len = key_words(&lambdas[..n - 1]).len();
+    let lane_vars = zk.lane_vars();
+    let group_scale = lambdas[n - 1];
+    for ((&lane, point), &c) in UNIFORM_LANES.iter().zip(&group.points).zip(&group.scales) {
+        let eq = primitives::multilinear::eq_table(point);
+        let scale = group_scale * c;
+        for (d, &e) in dense[lane << lane_vars..][..eq.len()].iter_mut().zip(&eq) {
+            *d += scale * e;
+        }
+    }
+    // Lanes interleaved, coefficient by coefficient: word `x` of lane `l` at `x * 64 + l`, so that a round's pairs are
+    // the lanes' low bits.
+    let (stride, lane) = (1usize << INITIAL_FOLDING_FACTOR, 1usize << lane_vars);
+    let transpose = |v: &(dyn Fn(usize) -> F192 + Sync)| -> Vec<F192> {
+        parallel::map_collect(lane * stride, |i| v(i % stride * lane + i / stride))
+    };
+    let p = transpose(&|i| F192::from(message[i]));
+    let w = transpose(&|i| dense[i]);
+    // The claim is tracked only by the prover's own checks, in tests.
+    let target = if cfg!(test) {
+        p.iter().zip(&w).map(|(&a, &b)| a * b).sum()
+    } else {
+        F192::ZERO
+    };
+    // Kept only for the check that the shown map gives the values sent.
+    let message = zk_checks::CHECK_SHOWN.then_some(message);
+    let ood_value = ood.value();
+    let check = |challenges: &[F192], rounds: &[[F192; 2]]| {
+        let opening = zk_checks::Opening {
+            stack: &zk,
+            weights: &weights,
+            weight: &dense,
+            group_scale,
+            group: &group,
+            ood: ood_point(&ood),
+            data_words,
+            key_words: key_words_len,
+            fc: challenges,
+        };
+        if let Some(message) = &message {
+            let sent: Vec<F192> = (rounds.iter().flatten().copied())
+                .chain([group_scale * group.value, ood_value])
+                .collect();
+            zk_checks::assert_shown(&opening, message, &sent);
+        }
+        !zk_checks::forced() && zk_checks::zk_opening_ok(&opening)
+    };
+    let level0 = whir::Level0::Dense { p, w, check: &check };
+    whir::recursive_prover_with_prepared_basis(&config, log_n, level0, target, prover_data, ps)
+}
+
+/// A claim's point.
+fn ood_point(claim: &StackClaim) -> &[F192] {
+    let StackClaim::Point { low_point, .. } = claim;
+    low_point
 }
 
 // ---------------------------------------------------------------------------
