@@ -7,3 +7,4 @@
 
 mod fixture;
 mod portable_verifier;
+mod zk;

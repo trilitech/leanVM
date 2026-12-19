@@ -16,8 +16,9 @@ fiat_shamir_prover.workspace = true
 keccak_gkr.workspace = true
 verifier.workspace = true
 tracing.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
+pcs = { workspace = true, features = ["test-hooks"] }
 primitives = { workspace = true, features = ["test-util"] }
-rand.workspace = true
 zkdsl_compiler.workspace = true

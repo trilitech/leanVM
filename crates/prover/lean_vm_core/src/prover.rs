@@ -5,6 +5,19 @@ use primitives::cast_slice;
 use primitives::field::{F64, F64x8, F192, F192x8, Prod8, Weights8, dot_base};
 use verifier::E;
 
+/// The witness streams in the prover's field.
+fn prover_witness(witness: &[(String, Vec<Vec<E>>)]) -> Vec<(String, Vec<Vec<F192>>)> {
+    witness
+        .iter()
+        .map(|(name, entries)| {
+            let entries = entries
+                .iter()
+                .map(|entry| entry.iter().copied().map(from_scalar).collect());
+            (name.clone(), entries.collect())
+        })
+        .collect()
+}
+
 /// The prover, as compiled for one set of target features: the build's own, or a CPU tier's (`crates/tiers`).
 pub struct BaseProver;
 
@@ -36,16 +49,25 @@ impl BaseProver {
         public_input: [E; 2],
         log_inv_rate: usize,
     ) -> Result<(Vec<u8>, isa::Stats), String> {
-        let witness: Vec<(String, Vec<Vec<F192>>)> = witness
-            .iter()
-            .map(|(name, entries)| {
-                let entries = entries
-                    .iter()
-                    .map(|entry| entry.iter().copied().map(from_scalar).collect());
-                (name.clone(), entries.collect())
-            })
-            .collect();
-        cpu::prove(program, &witness, public_input.map(from_scalar), log_inv_rate).map_err(|e| e.to_string())
+        cpu::prove(
+            program,
+            &prover_witness(witness),
+            public_input.map(from_scalar),
+            log_inv_rate,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::prove`] in zk mode ([`cpu::prove_zk`]), every random value drawn from `rng`.
+    pub fn prove_zk(
+        program: &isa::Program,
+        witness: &[(String, Vec<Vec<E>>)],
+        public_input: [E; 2],
+        log_inv_rate: usize,
+        rng: &mut dyn verifier::zk::ZkRandomness,
+    ) -> Result<(Vec<u8>, isa::Stats), String> {
+        let public_input = public_input.map(from_scalar);
+        cpu::prove_zk(program, &prover_witness(witness), public_input, log_inv_rate, rng).map_err(|e| e.to_string())
     }
 
     /// `f(i)` for every `i < n`, on the thread pool. `f` must not dispatch to the pool itself.

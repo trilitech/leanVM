@@ -31,7 +31,7 @@ primitives prover/primitives keccak256 parallel verifier
 fiat_shamir_prover prover/fiat_shamir_prover verifier keccak256 parallel primitives
 pcs prover/pcs parallel primitives fiat_shamir_prover tracing verifier
 keccak_gkr prover/keccak_gkr parallel primitives pcs fiat_shamir_prover tracing verifier
-lean_vm_core prover/lean_vm_core isa parallel primitives pcs fiat_shamir_prover keccak_gkr verifier tracing
+lean_vm_core prover/lean_vm_core isa parallel primitives pcs fiat_shamir_prover keccak_gkr verifier tracing rand
 "
 copied=$(echo "$crates" | cut -d' ' -f1)
 
@@ -57,7 +57,7 @@ workspace() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" ../../Cargo.toml | head -n 1; }
 dependency() { # tier, crate
     case "$2" in
     parallel) echo "$2 = { path = \"../../../prover/parallel\" }" ;;
-    tracing) echo "$2 = \"$(workspace tracing)\"" ;;
+    tracing | rand) echo "$2 = \"$(workspace "$2")\"" ;;
     *)
         if echo "$copied" | grep -qx "$2"; then
             echo "$2 = { package = \"$2_$1\", path = \"../$2\" }"
